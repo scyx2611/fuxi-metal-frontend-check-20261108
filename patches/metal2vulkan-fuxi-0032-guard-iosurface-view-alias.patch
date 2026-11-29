@@ -1,0 +1,131 @@
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1438,15 +1438,47 @@
+ 
+ /// FUXI: whether `storage_over_buffer` for `call` / `texels` allows aliasing an IOSurface plane's
+ /// padded rows (`Holds::Padding`), preserving alias eligibility for views of IOSurface textures.
++/// FUXI: whether writable `new_texture_view` over an IOSurface plane may alias padded rows
++/// directly (`FUXI_M2V_SURFACE_VIEW_ALIAS=1`); default false so writable views use `Storage::Shadow`
++/// instead of risking writes into RO-downgraded or cross-process IOSurface host mappings.
++pub(crate) fn fuxi_surface_view_alias() -> bool {
++    static VIEW_ALIAS: OnceLock<bool> = OnceLock::new();
++    *VIEW_ALIAS.get_or_init(|| {
++        std::env::var_os("FUXI_M2V_SURFACE_VIEW_ALIAS").is_some_and(|value| value == "1")
++    })
++}
++
++/// FUXI: whether `storage_over_buffer` for `call` / `texels` allows aliasing an IOSurface plane's
++/// padded rows (`Holds::Padding`), gating writable views behind `surface_view_alias`.
++pub(crate) fn fuxi_allows_padded_surface_alias_usage(
++    call: &str,
++    texels_iosurface: bool,
++    writable: bool,
++    surface_alias: bool,
++    surface_view_alias: bool,
++) -> bool {
++    if !surface_alias {
++        return false;
++    }
++    if call == "new_texture_with_iosurface_plane" {
++        return true;
++    }
++    texels_iosurface && (!writable || surface_view_alias)
++}
++
++/// FUXI: whether `storage_over_buffer` for `call` / `texels` allows aliasing an IOSurface plane's
++/// padded rows (`Holds::Padding`), preserving alias eligibility for views of IOSurface textures.
++#[allow(dead_code)]
+ pub(crate) fn fuxi_allows_padded_surface_alias_with(
+     call: &str,
+     texels_iosurface: bool,
+     surface_alias: bool,
+ ) -> bool {
+-    (call == "new_texture_with_iosurface_plane" || texels_iosurface) && surface_alias
++    fuxi_allows_padded_surface_alias_usage(call, texels_iosurface, false, surface_alias, true)
+ }
+ 
+ /// FUXI: runtime wrapper around [`fuxi_allows_padded_surface_alias_with`] reading [`fuxi_surface_alias`].
++#[allow(dead_code)]
+ pub(crate) fn fuxi_allows_padded_surface_alias(call: &str, texels_iosurface: bool) -> bool {
+     fuxi_allows_padded_surface_alias_with(call, texels_iosurface, fuxi_surface_alias())
+ }
+@@ -2035,7 +2067,18 @@
+         // every pass that drew into it (three full-screen copies per CoreAnimation pass into the
+         // display surface, measured by the kernel's per-IB profile). `FUXI_M2V_SURFACE_SHADOW` 1
+         // keeps the shadow (the default elsewhere).
+-        if holds.is_err() && fuxi_allows_padded_surface_alias(call, texels.iosurface) {
++        let view_writes = descriptor
++            .usage
++            .intersects(TextureUsage::RENDER_TARGET | TextureUsage::SHADER_WRITE);
++        if holds.is_err()
++            && fuxi_allows_padded_surface_alias_usage(
++                call,
++                texels.iosurface,
++                view_writes,
++                fuxi_surface_alias(),
++                fuxi_surface_view_alias(),
++            )
++        {
+             holds = Ok(Holds::Padding);
+         }
+         // Over bytes detached from their pages (`detach.rs`) no image aliases them: the texture
+diff --git a/crates/metal2vulkan-runtime/src/texture/view_shadow.rs b/crates/metal2vulkan-runtime/src/texture/view_shadow.rs
+--- a/crates/metal2vulkan-runtime/src/texture/view_shadow.rs
++++ b/crates/metal2vulkan-runtime/src/texture/view_shadow.rs
+@@ -355,7 +355,9 @@
+ mod tests {
+     use super::reinterpreted_buffer_descriptor;
+     use crate::address_map::AddressModeMap;
+-    use crate::texture::fuxi_allows_padded_surface_alias_with;
++    use crate::texture::{
++        fuxi_allows_padded_surface_alias_usage, fuxi_allows_padded_surface_alias_with,
++    };
+     use crate::texture_descriptor::TextureSwizzleChannels;
+     use crate::values::ResourceOptions;
+     use crate::view_plan::{Presented, ViewRecord};
+@@ -430,4 +432,43 @@
+             false
+         ));
+     }
+-}
++
++    #[test]
++    fn writable_iosurface_view_requires_explicit_opt_in_for_padded_alias() {
++        assert!(fuxi_allows_padded_surface_alias_usage(
++            "new_texture_with_iosurface_plane",
++            true,
++            true,
++            true,
++            false
++        ));
++        assert!(fuxi_allows_padded_surface_alias_usage(
++            "new_texture_view",
++            true,
++            false,
++            true,
++            false
++        ));
++        assert!(!fuxi_allows_padded_surface_alias_usage(
++            "new_texture_view",
++            true,
++            true,
++            true,
++            false
++        ));
++        assert!(fuxi_allows_padded_surface_alias_usage(
++            "new_texture_view",
++            true,
++            true,
++            true,
++            true
++        ));
++        assert!(!fuxi_allows_padded_surface_alias_usage(
++            "new_texture_view",
++            true,
++            false,
++            false,
++            true
++        ));
++    }
++}

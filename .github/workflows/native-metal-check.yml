@@ -90,6 +90,7 @@ jobs:
           cp harness/patches/nativemetal-fuxi-0032-p1-p3-hotpath-and-turnip-resolve-diag.patch source/tools/patches/
           cp harness/patches/nativemetal-fuxi-0034-lost-race-guard.patch source/tools/patches/
           cp harness/patches/nativemetal-fuxi-0035-surface-tex-cache-and-telemetry-split.patch source/tools/patches/
+          cp harness/patches/nativemetal-fuxi-0036-suppress-post-lost-flood.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0001-copy-span.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0002-fresh-zero.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0004-surface-alias.patch source/tools/patches/
@@ -120,6 +121,7 @@ jobs:
           cp harness/patches/metal2vulkan-fuxi-0029-bound-spares-command-pools.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0030-dont-care-preserve-and-diag.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0031-image-pool-and-block-hysteresis.patch source/tools/patches/
+          cp harness/patches/metal2vulkan-fuxi-0032-guard-iosurface-view-alias.patch source/tools/patches/
           (cd nativemetal-cache && shasum -a 256 -c SHA256SUMS)
           mkdir -p source/deps/ci-downloads
           cp nativemetal-cache/nativemetal-a96feceda55e8fed1e20c0a2998736cef7aab006-source-v1.tar.gz source/deps/ci-downloads/

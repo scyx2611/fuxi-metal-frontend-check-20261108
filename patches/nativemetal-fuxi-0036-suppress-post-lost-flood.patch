@@ -1,0 +1,109 @@
+diff --git a/FuxiLostRaceGuard.h b/FuxiLostRaceGuard.h
+--- a/FuxiLostRaceGuard.h
++++ b/FuxiLostRaceGuard.h
+@@ -16,11 +16,13 @@
+     std::mutex logMu;
+     std::atomic<bool> logged{false};
+     std::atomic<bool> failureNotified{false};
++    std::atomic<uint64_t> suppressedLogs{0};
+ 
+     void resetForTest() {
+         std::lock_guard<std::mutex> guard(logMu);
+         logged.store(false, std::memory_order_release);
+         failureNotified.store(false, std::memory_order_release);
++        suppressedLogs.store(0, std::memory_order_release);
+     }
+ };
+ 
+@@ -208,3 +210,31 @@
+     fuxiRecordFailureWithLostContext(latch, ops, where, detail);
+     return false;
+ }
++
++inline uint64_t fuxiSuppressedLostLogs(const FuxiLostLatch &latch) {
++    return latch.suppressedLogs.load(std::memory_order_relaxed);
++}
++
++inline bool fuxiShouldLogProblemAfterLost(const FuxiLostLatch &latch, bool blocked) {
++    if (latch.logged.load(std::memory_order_acquire) &&
++        (latch.failureNotified.load(std::memory_order_acquire) || blocked)) {
++        return false;
++    }
++    return true;
++}
++
++inline bool fuxiShouldLogRefusal(
++    FuxiLostLatch &latch,
++    bool blocked,
++    const FuxiLostRaceOps &ops,
++    const char *where) {
++    if (!fuxiShouldLogProblemAfterLost(latch, blocked)) {
++        latch.suppressedLogs.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    if (fuxiRecordLostIfDeviceLost(latch, ops, where)) {
++        latch.suppressedLogs.fetch_add(1, std::memory_order_relaxed);
++        return false;
++    }
++    return true;
++}
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -361,13 +361,22 @@
+ }
+ static void noteProblem(NSString *what) {
+  noteFirstLostOnce("problem");
++ gProblems++;
++ if(!fuxiShouldLogProblemAfterLost(gLostLatch,fuxiBlocked())) {
++  gLostLatch.suppressedLogs.fetch_add(1,std::memory_order_relaxed);
++  return;
++ }
+  fuxiFailure(what.UTF8String);
+- gProblems++;
+  std::lock_guard<std::mutex> lock(gProblemLock);
+  memcpy(gLastProblems[1],gLastProblems[0],sizeof gLastProblems[0]);
+  strlcpy(gLastProblems[0],what.UTF8String?:"?",sizeof gLastProblems[0]);
+ }
+-#define NBLOG(...) do{NSString *nbText=[NSString stringWithFormat:__VA_ARGS__];NSLog(@"%@",nbText);noteProblem(nbText);}while(0)
++#define NBLOG(...) do{ \
++ if(!fuxiShouldLogRefusal(gLostLatch,fuxiBlocked(),fuxiLostOps(),"nblog")){gProblems++;break;} \
++ NSString *nbText=[NSString stringWithFormat:__VA_ARGS__]; \
++ NSLog(@"%@",nbText); \
++ noteProblem(nbText); \
++}while(0)
+ // The pixel formats textures were asked for (first eight distinct), with how many were refused: native_bridge_metal_formats.
+ static uint32_t gFormats[8];static unsigned gFormatCount;static std::atomic<uint64_t> gTextureRefusals;
+ // Textures over IOSurfaces: made, refused, and how many of the requests named a planar surface.
+@@ -2587,6 +2596,11 @@
+ @implementation NBQueue
+ - (void)dealloc { try { @try {nmb_queue_release(_handle);} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (id<MTLCommandBuffer>)commandBuffer { try { @try {
++ if(fuxiRecordLostIfDeviceLost("commandBuffer") || fuxiBlocked()) {
++  (void)fuxiShouldLogRefusal(gLostLatch,true,fuxiLostOps(),"commandBuffer");
++  gProblems++;
++  return nil;
++ }
+  NmbCommandBuffer *handle=nmb_command_buffer_new(_handle);
+  if(!handle){NBLOG(@"native-metal: commandBuffer refused: %@",lastError());return nil;}
+  NBCommandBuffer *commandBuffer=[NBCommandBuffer new];commandBuffer.handle=handle;commandBuffer.queue=self;return (id<MTLCommandBuffer>)commandBuffer;
+@@ -3165,6 +3179,11 @@
+  return (id<MTLBuffer>)buffer;
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d { try { @try {
++ if(fuxiRecordLostIfDeviceLost("texture") || fuxiBlocked()) {
++  (void)fuxiShouldLogRefusal(gLostLatch,true,fuxiLostOps(),"texture");
++  gProblems++;
++  return nil;
++ }
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+  FrameMake make(&FrameMakes::textures);NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);
+  if(!handle){NBLOG(@"native-metal: texture refused: %@",lastError());return nil;}
+@@ -3818,6 +3837,7 @@
+   case 12:return pool.misses;
+   case 13:return pool.evicts;
+   case 14:return pool.entries;
++  case 15:return fuxiSuppressedLostLogs(gLostLatch);
+   default:return 0;
+  }
+ }
