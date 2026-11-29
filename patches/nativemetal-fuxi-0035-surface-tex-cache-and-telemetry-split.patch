@@ -1,0 +1,24 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 817fea4..f4ec09e 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -595,7 +595,7 @@ struct HeldImport {
+  std::list<HeldImportKey>::iterator lruIt;
+ };
+ static constexpr size_t kMaxHeldImports = 32;
+-static constexpr size_t kMaxHeldSurfaceTextures = 48;
++static constexpr size_t kMaxHeldSurfaceTextures = 96;
+ static constexpr size_t kMaxHeldImportBytes = 128ULL << 20;
+ struct SurfaceTextureKey {
+  uint64_t surfaceId,address,surfaceBytes,plane,offset,rowBytes;
+@@ -3814,6 +3814,10 @@ extern "C" uint64_t fuxi_native_metal_metric(unsigned index){
+   case 3:return pool.misses+gSurfaceTexCacheMisses.load();
+   case 4:return pool.evicts+gSurfaceTexCacheEvicts.load();
+   case 7:return pool.bytes;
++  case 11:return pool.hits;
++  case 12:return pool.misses;
++  case 13:return pool.evicts;
++  case 14:return pool.entries;
+   default:return 0;
+  }
+ }
