@@ -1,0 +1,76 @@
+diff --git a/tools/fuxi-metal/BackboardGate.hpp b/tools/fuxi-metal/BackboardGate.hpp
+index 229cf77..a108263 100755
+--- a/tools/fuxi-metal/BackboardGate.hpp
++++ b/tools/fuxi-metal/BackboardGate.hpp
+@@ -27,6 +27,7 @@ class BackboardGate {
+ public:
+  struct NativeTelemetrySnapshot {
+   uint64_t texPoolHits=0,texPoolMisses=0,texPoolEvicts=0,texPoolBytes=0,surfaceImportHits=0,surfaceImportMisses=0;
++  uint64_t imgPoolHits=0,imgPoolMisses=0,imgPoolEvicts=0,imgPoolEntries=0;
+  };
+  using TelemetryReader = NativeTelemetrySnapshot(*)();
+  static uint64_t clampWallMsToNs(double wallMS) {
+@@ -179,9 +180,9 @@ public:
+   // skipped/asked per kind
+   if(systemTranslationPolicy().bindSkip && extraLen>=0 && size_t(extraLen)<sizeof extra)snprintf(extra+extraLen,sizeof extra-size_t(extraLen)," bind_skip=push:%llu/%llu,vertex:%llu/%llu,index:%llu/%llu",
+    (unsigned long long)bindPushSkips.load(),(unsigned long long)bindPushCalls.load(),(unsigned long long)bindVertexSkips.load(),(unsigned long long)bindVertexCalls.load(),(unsigned long long)bindIndexSkips.load(),(unsigned long long)bindIndexCalls.load());
+-  fprintf(out,"FUXI MTL: backboardd frames=%llu gpu_ms=%.3f late=%llu failures=%llu sampling_skipped=%llu hz=%.2f window_frames=%llu gpu_busy_est_pct=%.1f tex_pool_hits=%llu tex_pool_misses=%llu tex_pool_trims=%llu tex_pool_bytes=%llu tex_pool_wasted=%llu tex_pool_idle_trims=%llu tex_pool_pressure_trims=%llu tex_pool_reject_full=%llu tex_pool_reject_budget=%llu tex_pool_class_hits=%s tex_pool_class_misses=%s tex_pool_miss_causes=%s slab_hits=%llu slab_grows=%llu slab_grow_cold=%llu slab_grow_frag=%llu slab_grow_full=%llu slab_grow_refused=%llu slab_frees=%llu slab_trims=%llu slab_bytes=%llu slab_free_bytes=%llu buf_pool_hits=%llu buf_pool_misses=%llu buf_pool_trims=%llu buf_pool_bytes=%llu surface_import_hits=%llu surface_import_misses=%llu tex_pool_evicts=%llu p95=%.3f p99=%.3f late_budget_ms=%.3f%s\n",
++  fprintf(out,"FUXI MTL: backboardd frames=%llu gpu_ms=%.3f late=%llu failures=%llu sampling_skipped=%llu hz=%.2f window_frames=%llu gpu_busy_est_pct=%.1f tex_pool_hits=%llu tex_pool_misses=%llu tex_pool_trims=%llu tex_pool_bytes=%llu tex_pool_wasted=%llu tex_pool_idle_trims=%llu tex_pool_pressure_trims=%llu tex_pool_reject_full=%llu tex_pool_reject_budget=%llu tex_pool_class_hits=%s tex_pool_class_misses=%s tex_pool_miss_causes=%s slab_hits=%llu slab_grows=%llu slab_grow_cold=%llu slab_grow_frag=%llu slab_grow_full=%llu slab_grow_refused=%llu slab_frees=%llu slab_trims=%llu slab_bytes=%llu slab_free_bytes=%llu buf_pool_hits=%llu buf_pool_misses=%llu buf_pool_trims=%llu buf_pool_bytes=%llu surface_import_hits=%llu surface_import_misses=%llu tex_pool_evicts=%llu p95=%.3f p99=%.3f late_budget_ms=%.3f img_pool_hits=%llu img_pool_misses=%llu img_pool_evicts=%llu img_pool_entries=%llu%s\n",
+    (unsigned long long)frameCount,count?gpuDelta/1e6/double(count):0.0,(unsigned long long)lateCount,
+-   (unsigned long long)failureCount,(unsigned long long)skippedSamplingDraws.load(),double(count)/span,(unsigned long long)count,busy,(unsigned long long)texHits,(unsigned long long)texMisses,(unsigned long long)texEvicts,(unsigned long long)texBytes,(unsigned long long)texturePoolWasted.load(),(unsigned long long)texturePoolIdleTrims.load(),(unsigned long long)texturePoolPressureTrims.load(),(unsigned long long)texturePoolRejectFull.load(),(unsigned long long)texturePoolRejectBudget.load(),classCounts(texturePoolClassHits).c_str(),classCounts(texturePoolClassMisses).c_str(),causeCounts().c_str(),(unsigned long long)slabHits.load(),(unsigned long long)slabGrows.load(),(unsigned long long)slabGrowCold.load(),(unsigned long long)slabGrowFrag.load(),(unsigned long long)slabGrowFull.load(),(unsigned long long)slabGrowRefused.load(),(unsigned long long)slabFrees.load(),(unsigned long long)slabTrims.load(),(unsigned long long)slabBytes.load(),(unsigned long long)slabFreeBytes.load(),(unsigned long long)bufferPoolHits.load(),(unsigned long long)bufferPoolMisses.load(),(unsigned long long)bufferPoolTrims.load(),(unsigned long long)bufferPoolBytes.load(),(unsigned long long)surfHits,(unsigned long long)surfMisses,(unsigned long long)texEvicts,p95Ms,p99Ms,is120?(1000.0/120.0):(1000.0/60.0),extra);
++   (unsigned long long)failureCount,(unsigned long long)skippedSamplingDraws.load(),double(count)/span,(unsigned long long)count,busy,(unsigned long long)texHits,(unsigned long long)texMisses,(unsigned long long)texEvicts,(unsigned long long)texBytes,(unsigned long long)texturePoolWasted.load(),(unsigned long long)texturePoolIdleTrims.load(),(unsigned long long)texturePoolPressureTrims.load(),(unsigned long long)texturePoolRejectFull.load(),(unsigned long long)texturePoolRejectBudget.load(),classCounts(texturePoolClassHits).c_str(),classCounts(texturePoolClassMisses).c_str(),causeCounts().c_str(),(unsigned long long)slabHits.load(),(unsigned long long)slabGrows.load(),(unsigned long long)slabGrowCold.load(),(unsigned long long)slabGrowFrag.load(),(unsigned long long)slabGrowFull.load(),(unsigned long long)slabGrowRefused.load(),(unsigned long long)slabFrees.load(),(unsigned long long)slabTrims.load(),(unsigned long long)slabBytes.load(),(unsigned long long)slabFreeBytes.load(),(unsigned long long)bufferPoolHits.load(),(unsigned long long)bufferPoolMisses.load(),(unsigned long long)bufferPoolTrims.load(),(unsigned long long)bufferPoolBytes.load(),(unsigned long long)surfHits,(unsigned long long)surfMisses,(unsigned long long)texEvicts,p95Ms,p99Ms,is120?(1000.0/120.0):(1000.0/60.0),(unsigned long long)snap.imgPoolHits,(unsigned long long)snap.imgPoolMisses,(unsigned long long)snap.imgPoolEvicts,(unsigned long long)snap.imgPoolEntries,extra);
+   if(trace)spareTrace->report(out);
+  }
+  BackboardGate()=default;
+diff --git a/tools/fuxi-metal/BackboardGateTests.cpp b/tools/fuxi-metal/BackboardGateTests.cpp
+index f96ee67..95e80ac 100755
+--- a/tools/fuxi-metal/BackboardGateTests.cpp
++++ b/tools/fuxi-metal/BackboardGateTests.cpp
+@@ -85,5 +85,31 @@ int main(){
+    fclose(log);assert(first==1 && cont>=2);}
+   clear(late);assert(!rmdir(late));
+  }
+- puts("PASS: backboardd boot reset, crash strike/deny, good/rearm, runtime fault, exclusive lease, private record integrity, write failure and ForegroundClientGate decoupling");
++ // 0038 telemetry split: reader populates img_pool_* (metrics 11..14) while preserving legacy tex_pool_* and late_budget_ms= fields.
++ {
++  char tele[]="/tmp/fuxi-backboard-tele-XXXXXX";assert(mkdtemp(tele));
++  auto gate=std::make_unique<fuxi::BackboardGate>();
++  assert(gate->admit(bootA,storage(tele)));
++  gate->setPanel120(true);
++  gate->setTelemetryReader([](){
++   fuxi::BackboardGate::NativeTelemetrySnapshot s{};
++   s.texPoolHits=2100; s.texPoolMisses=3000; s.texPoolEvicts=2600; s.texPoolBytes=77844480;
++   s.surfaceImportHits=264; s.surfaceImportMisses=81;
++   s.imgPoolHits=1900; s.imgPoolMisses=2800; s.imgPoolEvicts=2400; s.imgPoolEntries=144;
++   return s;
++  });
++  gate->completed(3600000,5.0);
++  FILE *out=tmpfile();assert(out);
++  gate->reportTo(out,true);
++  rewind(out);
++  char buf[2048]={};size_t nr=fread(buf,1,sizeof(buf)-1,out);fclose(out);
++  assert(nr>0);
++  std::string line(buf,nr);
++  assert(line.find("FUXI MTL: backboardd frames=1 ")!=std::string::npos);
++  assert(line.find("tex_pool_hits=2100 tex_pool_misses=3000 tex_pool_trims=2600 tex_pool_bytes=77844480")!=std::string::npos);
++  assert(line.find("surface_import_hits=264 surface_import_misses=81 tex_pool_evicts=2600")!=std::string::npos);
++  assert(line.find("late_budget_ms=8.333 img_pool_hits=1900 img_pool_misses=2800 img_pool_evicts=2400 img_pool_entries=144")!=std::string::npos);
++  clear(tele);assert(!rmdir(tele));
++ }
++ puts("PASS: backboardd boot reset, crash strike/deny, good/rearm, runtime fault, exclusive lease, private record integrity, write failure, ForegroundClientGate decoupling and telemetry split");
+ }
+diff --git a/tools/fuxi-metal/Frontend.mm b/tools/fuxi-metal/Frontend.mm
+index 1dd6708..18f207f 100755
+--- a/tools/fuxi-metal/Frontend.mm
++++ b/tools/fuxi-metal/Frontend.mm
+@@ -1735,6 +1735,10 @@ static NSString *surfaceDescriptorText(IOSurfaceRef surface,NSUInteger plane){
+     snap.surfaceImportHits=nativeMetric(5);
+     snap.surfaceImportMisses=nativeMetric(6);
+     snap.texPoolBytes=nativeMetric(7);
++    snap.imgPoolHits=nativeMetric(11);
++    snap.imgPoolMisses=nativeMetric(12);
++    snap.imgPoolEvicts=nativeMetric(13);
++    snap.imgPoolEntries=nativeMetric(14);
+     return snap;
+    });
+   }

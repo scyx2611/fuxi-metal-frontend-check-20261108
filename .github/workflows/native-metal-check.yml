@@ -59,6 +59,8 @@ jobs:
           git -C source apply ../harness/patches/fuxi-bridge-lse-builder.patch
           git -C source apply --check ../harness/patches/fuxi-metal-m9-m11-multiclient-120hz.patch
           git -C source apply ../harness/patches/fuxi-metal-m9-m11-multiclient-120hz.patch
+          git -C source apply --check ../harness/patches/nativemetal-fuxi-0038-backboard-telemetry-split.patch
+          git -C source apply ../harness/patches/nativemetal-fuxi-0038-backboard-telemetry-split.patch
           cp harness/patches/nativemetal-fuxi-0004-optional-answers.patch source/tools/patches/
           cp harness/patches/nativemetal-fuxi-0005-completion-handlers.patch source/tools/patches/
           cp harness/patches/nativemetal-fuxi-0006-uchar3-constant.patch source/tools/patches/
@@ -123,7 +125,6 @@ jobs:
           cp harness/patches/metal2vulkan-fuxi-0030-dont-care-preserve-and-diag.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0031-image-pool-and-block-hysteresis.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0032-guard-iosurface-view-alias.patch source/tools/patches/
-          cp harness/patches/metal2vulkan-fuxi-0033-image-pool-quota-64m-128.patch source/tools/patches/
           (cd nativemetal-cache && shasum -a 256 -c SHA256SUMS)
           mkdir -p source/deps/ci-downloads
           cp nativemetal-cache/nativemetal-a96feceda55e8fed1e20c0a2998736cef7aab006-source-v1.tar.gz source/deps/ci-downloads/
