@@ -1,0 +1,40 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 9dfc7e6..27f83c8 100755
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3838,6 +3838,7 @@ extern "C" uint64_t fuxi_native_metal_metric(unsigned index){
+   case 13:return pool.evicts;
+   case 14:return pool.entries;
+   case 15:return fuxiSuppressedLostLogs(gLostLatch);
++  case 16:return nmb_device_image_pool_declines(gDevice);
+   default:return 0;
+  }
+ }
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index 4ef76fa..ef172f1 100755
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -53,6 +53,7 @@ struct NmbImagePoolStats {
+     uint64_t hits, misses, evicts, entries, bytes;
+ };
+ bool nmb_device_image_pool_stats(const NmbDevice *, struct NmbImagePoolStats *);
++uint64_t nmb_device_image_pool_declines(const NmbDevice *);
+ size_t nmb_last_warning(char *out, size_t size);
+ bool nmb_device_max_threads_per_threadgroup(const NmbDevice *, uint64_t out[3]);
+ /* Device queries the runtime answers by Metal selector: Apple's private counts and flags where the device has an answer of its own,
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 8d947dc..8e011d6 100755
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -373,6 +373,11 @@ pub extern "C" fn nmb_device_image_pool_stats(device: *const NmbDevice, out: *mu
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_image_pool_declines(device: *const NmbDevice) -> u64 {
++    guard(0, || Ok(get(device)?.0.image_pool_declines()))
++}
++
+ /// The last warning the device's sink received, as a C string; returns its length.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_last_warning(out: *mut c_char, size: usize) -> usize {
