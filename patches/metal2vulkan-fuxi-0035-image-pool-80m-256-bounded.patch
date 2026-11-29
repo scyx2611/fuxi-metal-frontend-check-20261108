@@ -1,0 +1,234 @@
+diff --git a/crates/metal2vulkan-runtime/src/image_pool.rs b/crates/metal2vulkan-runtime/src/image_pool.rs
+index 2bc7202..75ea2f3 100755
+--- a/crates/metal2vulkan-runtime/src/image_pool.rs
++++ b/crates/metal2vulkan-runtime/src/image_pool.rs
+@@ -9,8 +9,8 @@
+ //!   `DeviceShared::memory`. Entries to destroy are drained/evicted out of the mutex first and
+ //!   destroyed lock-free via [`destroy_entries`], strictly destroying each `VkImage` before freeing
+ //!   its [`Placement`].
+-//! - **Budgets & TTL.** Bounded by [`IMAGE_POOL_TTL`] (45 s), [`MAX_POOL_BYTES`] (96 MiB),
+-//!   [`MAX_POOL_IMAGES`] (192), and [`MAX_POOL_ENTRY_BYTES`] (48 MiB).
++//! - **Budgets & TTL.** Bounded by [`IMAGE_POOL_TTL`] (45 s), [`MAX_POOL_BYTES`] (80 MiB),
++//!   [`MAX_POOL_IMAGES`] (256), and [`MAX_POOL_ENTRY_BYTES`] (48 MiB).
+ 
+ use crate::device::lock;
+ use crate::memory::{Memory, MemoryClass, Placement};
+@@ -24,11 +24,11 @@ use std::time::{Duration, Instant};
+ /// Time-to-live of an idle pooled `VkImage` before automatic eviction.
+ pub(super) const IMAGE_POOL_TTL: Duration = Duration::from_secs(45);
+ 
+-/// Maximum total backing bytes held across all pooled images on one device (96 MiB).
+-pub(super) const MAX_POOL_BYTES: u64 = 96 << 20;
++/// Maximum total backing bytes held across all pooled images on one device (80 MiB).
++pub(super) const MAX_POOL_BYTES: u64 = 80 << 20;
+ 
+ /// Maximum number of pooled `VkImage` entries kept on one device.
+-pub(super) const MAX_POOL_IMAGES: usize = 192;
++pub(super) const MAX_POOL_IMAGES: usize = 256;
+ 
+ /// Maximum backing byte size of a single poolable `VkImage` (48 MiB).
+ pub(super) const MAX_POOL_ENTRY_BYTES: u64 = 48 << 20;
+@@ -37,6 +37,10 @@ pub(super) const MAX_POOL_ENTRY_BYTES: u64 = 48 << 20;
+ /// so post-idle frame transitions amortize `vkDestroyImage` / placement frees across frames.
+ pub(super) const MAX_HOT_EXPIRED_PER_OP: usize = 8;
+ 
++/// Maximum number of non-expired LRU entries evicted for count/byte budgets during a single
++/// hot `give_back` call so a large texture return cannot cascade `vkDestroyImage` stalls.
++pub(super) const MAX_HOT_BUDGET_EVICTS_PER_OP: usize = 8;
++
+ /// 12-field lookup key covering every `VkImageCreateInfo` parameter, view format list, queue
+ /// sharing mode, and [`MemoryClass`] compatibility property of a runtime-owned `VkImage`.
+ #[derive(Clone, PartialEq, Eq, Hash)]
+@@ -102,7 +106,7 @@ impl ImagePoolInner {
+         expired: &mut Vec<PooledImage>,
+         limit: usize,
+     ) {
+-        // Bounded by MAX_POOL_IMAGES (192), so scanning entries handles non-monotonic timestamps;
++        // Bounded by MAX_POOL_IMAGES (256), so scanning entries handles non-monotonic timestamps;
+         // hot operations pass MAX_HOT_EXPIRED_PER_OP to avoid post-idle frame-time cliffs.
+         let mut evicted_now = 0;
+         let mut idx = 0;
+@@ -190,20 +194,31 @@ impl ImagePool {
+         // record monotonic timestamps under lock.
+         let now = explicit_now.unwrap_or_else(Instant::now);
+         inner.evict_expired_bounded(now, &mut evicted, MAX_HOT_EXPIRED_PER_OP);
+-        while inner.entries.len() >= MAX_POOL_IMAGES
+-            || inner.total_bytes.saturating_add(size) > MAX_POOL_BYTES
++        let mut budget_evicts = 0usize;
++        while budget_evicts < MAX_HOT_BUDGET_EVICTS_PER_OP
++            && (inner.entries.len() >= MAX_POOL_IMAGES
++                || inner.total_bytes.saturating_add(size) > MAX_POOL_BYTES)
+         {
+             let Some(oldest) = inner.entries.pop_front() else {
+                 break;
+             };
+             inner.total_bytes = inner.total_bytes.saturating_sub(oldest.image.placement.size());
+             evicted.push(oldest.image);
++            budget_evicts += 1;
++        }
++        if inner.entries.len() >= MAX_POOL_IMAGES
++            || inner.total_bytes.saturating_add(size) > MAX_POOL_BYTES
++        {
++            // Bounded hot-path protection: if <= 8 LRU evictions cannot make room for `image`,
++            // decline pooling it and destroy it directly rather than flushing dozens of small entries.
++            evicted.push(image);
++        } else {
++            inner.total_bytes = inner.total_bytes.saturating_add(size);
++            inner.entries.push_back(PoolEntry {
++                image,
++                returned_at: now,
++            });
+         }
+-        inner.total_bytes = inner.total_bytes.saturating_add(size);
+-        inner.entries.push_back(PoolEntry {
+-            image,
+-            returned_at: now,
+-        });
+         drop(inner);
+         if !evicted.is_empty() {
+             self.evicts.fetch_add(evicted.len() as u64, Ordering::Relaxed);
+diff --git a/crates/metal2vulkan-runtime/src/tests/image_pool.rs b/crates/metal2vulkan-runtime/src/tests/image_pool.rs
+index 60df290..07c675b 100755
+--- a/crates/metal2vulkan-runtime/src/tests/image_pool.rs
++++ b/crates/metal2vulkan-runtime/src/tests/image_pool.rs
+@@ -1,8 +1,9 @@
+ //! Unit and mock `ash::Device` lifecycle tests for the owned `VkImage` backing pool (`image_pool.rs`).
+ 
+ use crate::image_pool::{
+-    destroy_entries, ImagePool, ImagePoolKey, PooledImage, IMAGE_POOL_TTL, MAX_HOT_EXPIRED_PER_OP,
+-    MAX_POOL_BYTES, MAX_POOL_ENTRY_BYTES, MAX_POOL_IMAGES,
++    destroy_entries, ImagePool, ImagePoolKey, PooledImage, IMAGE_POOL_TTL,
++    MAX_HOT_BUDGET_EVICTS_PER_OP, MAX_HOT_EXPIRED_PER_OP, MAX_POOL_BYTES, MAX_POOL_ENTRY_BYTES,
++    MAX_POOL_IMAGES,
+ };
+ use crate::memory::{Holds, Memory, MemoryClass, Placement};
+ use ash::vk::{self, Handle};
+@@ -332,7 +333,7 @@ fn ttl_pool_eviction() {
+     let key = base_key();
+ 
+     // Entry 201 is a dedicated allocation (> 32 MiB) so Memory::free immediately triggers vkFreeMemory.
+-    // Pair with a 16 MiB entry 202 so both remain under MAX_POOL_BYTES (96 MiB).
++    // Pair with a 16 MiB entry 202 so both remain under MAX_POOL_BYTES (80 MiB).
+     assert!(pool
+         .give_back_at(make_entry(&harness, key.clone(), 201, 40 << 20, t0), t0)
+         .is_empty());
+@@ -378,7 +379,10 @@ fn budget_bytes_and_count_cap_lru_eviction() {
+     assert_eq!(pool.stats(), (0, 0));
+     assert_eq!(harness.image_destroy_count(), 1);
+ 
+-    // 2. Count cap (MAX_POOL_IMAGES = 192): inserting MAX_POOL_IMAGES + 7 small entries evicts oldest 7.
++    // 2. Count cap (MAX_POOL_IMAGES = 256): inserting MAX_POOL_IMAGES + 7 small entries evicts oldest 7.
++    assert_eq!(MAX_POOL_IMAGES, 256);
++    assert_eq!(MAX_POOL_BYTES, 80 << 20);
++    assert_eq!(MAX_HOT_BUDGET_EVICTS_PER_OP, 8);
+     for i in 0..(MAX_POOL_IMAGES + 7) {
+         let now = t0 + Duration::from_millis(i as u64);
+         let evicted = pool.give_back_at(make_entry(&harness, key.clone(), 1000 + i as u64, 4096, now), now);
+@@ -397,7 +401,7 @@ fn budget_bytes_and_count_cap_lru_eviction() {
+     assert_eq!(popped.first().copied(), Some(1000 + MAX_POOL_IMAGES as u64 + 6));
+     assert_eq!(popped.last().copied(), Some(1007));
+ 
+-    // 3. Bytes cap (MAX_POOL_BYTES = 96 MiB): inserting 4 x 25 MiB (= 100 MiB) evicts oldest first.
++    // 3. Bytes cap (MAX_POOL_BYTES = 80 MiB): inserting 4 x 25 MiB (= 100 MiB) evicts oldest first.
+     let ops_before = harness.image_destroy_count();
+     let big = 25 << 20;
+     for j in 0..4u64 {
+@@ -632,7 +636,7 @@ fn burst_10app_retention_survives_idle_gap_and_shape_diversity() {
+     let t0 = Instant::now();
+     let base = base_key();
+ 
+-    // Simulate 110 distinct UI/App layer shapes totaling ~74 MiB (< 96 MiB / 192 cap).
++    // Simulate 110 distinct UI/App layer shapes totaling ~75 MiB (< 80 MiB / 256 cap).
+     let mut keys = Vec::new();
+     for i in 0..110u32 {
+         let k = ImagePoolKey {
+@@ -660,3 +664,89 @@ fn burst_10app_retention_survives_idle_gap_and_shape_diversity() {
+     let st = pool.telemetry_stats();
+     assert_eq!((st.hits, st.misses, st.evicts, st.entries, st.bytes), (110, 0, 0, 0, 0));
+ }
++
++#[test]
++fn small_uikit_texture_count_above_192_fits_under_80mib() {
++    let harness = MockHarness::new();
++    let pool = ImagePool::default();
++    let t0 = Instant::now();
++    let base = base_key();
++
++    // Simulate 256 distinct small UIKit/glyph shapes (200 KiB each = 50 MiB < 80 MiB, > old 192 cap).
++    let mut keys = Vec::new();
++    for i in 0..256u32 {
++        let k = ImagePoolKey {
++            extent: [64 + (i % 32) * 16, 64 + (i / 32) * 16, 1],
++            ..base.clone()
++        };
++        let now = t0 + Duration::from_millis(i as u64);
++        let evicted = pool.give_back_at(make_entry(&harness, k.clone(), 9000 + i as u64, 200 * 1024, now), now);
++        assert!(evicted.is_empty(), "small shape {i} must fit without premature count-cap eviction");
++        keys.push(k);
++    }
++    assert_eq!(pool.stats(), (256, 256 * 200 * 1024));
++
++    let after_idle = t0 + Duration::from_secs(15);
++    for k in &keys {
++        let (hit, expired) = pool.take_at(k, after_idle);
++        assert!(expired.is_empty());
++        assert!(hit.is_some());
++    }
++    let st = pool.telemetry_stats();
++    assert_eq!((st.hits, st.misses, st.evicts, st.entries, st.bytes), (256, 0, 0, 0, 0));
++}
++
++#[test]
++fn bounded_budget_eviction_caps_hot_evicts_and_declines_large_overflow() {
++    let harness = MockHarness::new();
++    let pool = ImagePool::default();
++    let t0 = Instant::now();
++    let base = base_key();
++
++    // Fill all 256 slots with 300 KiB small entries (256 * 300 KiB = 75 MiB <= 80 MiB).
++    let small_size: u64 = 300 * 1024;
++    for i in 0..256u64 {
++        let k = ImagePoolKey {
++            extent: [128 + (i as u32 % 32) * 8, 128 + (i as u32 / 32) * 8, 1],
++            ..base.clone()
++        };
++        let now = t0 + Duration::from_millis(i);
++        let evicted = pool.give_back_at(make_entry(&harness, k, 10_000 + i, small_size, now), now);
++        assert!(evicted.is_empty());
++    }
++    assert_eq!(pool.stats(), (256, 256 * small_size));
++
++    // Returning a 12 MiB texture would require evicting 24 small entries (> MAX_HOT_BUDGET_EVICTS_PER_OP = 8).
++    // The pool must evict at most 8 oldest small entries, decline pooling the 12 MiB entry, and stay <= 80 MiB / 256.
++    let big_key = ImagePoolKey {
++        extent: [2048, 1536, 1],
++        ..base.clone()
++    };
++    let t_big = t0 + Duration::from_secs(1);
++    let evicted = pool.give_back_at(make_entry(&harness, big_key.clone(), 20_001, 12 << 20, t_big), t_big);
++    assert_eq!(evicted.len(), MAX_HOT_BUDGET_EVICTS_PER_OP + 1);
++    for (idx, item) in evicted[..MAX_HOT_BUDGET_EVICTS_PER_OP].iter().enumerate() {
++        assert_eq!(item.raw.as_raw(), 10_000 + idx as u64);
++    }
++    assert_eq!(evicted[MAX_HOT_BUDGET_EVICTS_PER_OP].raw.as_raw(), 20_001);
++    destroy_entries(&harness.vk, &harness.memory, evicted);
++    assert_eq!(pool.stats(), (248, 248 * small_size));
++
++    // Returning an 8 MiB entry needs only 3 small evictions (248 * 300 KiB = 74,400 KiB; 8 MiB = 8,192 KiB;
++    // 82,592 KiB > 81,920 KiB -> evict 3 * 300 KiB = 900 KiB -> 81,692 KiB <= 80 MiB), so it succeeds within 8 evicts.
++    let t_med = t0 + Duration::from_secs(2);
++    let evicted_med = pool.give_back_at(make_entry(&harness, big_key.clone(), 20_002, 8 << 20, t_med), t_med);
++    assert_eq!(evicted_med.len(), 3);
++    for (idx, item) in evicted_med.iter().enumerate() {
++        assert_eq!(item.raw.as_raw(), 10_008 + idx as u64);
++    }
++    destroy_entries(&harness.vk, &harness.memory, evicted_med);
++    let (count, bytes) = pool.stats();
++    assert_eq!(count, 246);
++    assert_eq!(bytes, 245 * small_size + (8 << 20));
++    assert!(count <= MAX_POOL_IMAGES);
++    assert!(bytes <= MAX_POOL_BYTES);
++    let (hit, expired) = pool.take_at(&big_key, t_med + Duration::from_millis(10));
++    assert!(expired.is_empty());
++    assert_eq!(hit.unwrap().raw.as_raw(), 20_002);
++}
