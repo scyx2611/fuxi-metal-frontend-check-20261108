@@ -127,6 +127,7 @@ jobs:
           cp harness/patches/metal2vulkan-fuxi-0031-image-pool-and-block-hysteresis.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0032-guard-iosurface-view-alias.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0036-image-pool-split-88m-256.patch source/tools/patches/
+          cp harness/patches/metal2vulkan-fuxi-0037-pool32m-hyst1-xevict.patch source/tools/patches/
           (cd nativemetal-cache && shasum -a 256 -c SHA256SUMS)
           mkdir -p source/deps/ci-downloads
           cp nativemetal-cache/nativemetal-a96feceda55e8fed1e20c0a2998736cef7aab006-source-v1.tar.gz source/deps/ci-downloads/
