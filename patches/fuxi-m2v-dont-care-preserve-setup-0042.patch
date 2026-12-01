@@ -1,0 +1,298 @@
+diff --git a/tools/fuxi-metal/BackboardGate.hpp b/tools/fuxi-metal/BackboardGate.hpp
+index 3e06e60..5044f1f 100644
+--- a/tools/fuxi-metal/BackboardGate.hpp
++++ b/tools/fuxi-metal/BackboardGate.hpp
+@@ -28,6 +28,7 @@ public:
+  struct NativeTelemetrySnapshot {
+   uint64_t texPoolHits=0,texPoolMisses=0,texPoolEvicts=0,texPoolBytes=0,surfaceImportHits=0,surfaceImportMisses=0;
+   uint64_t imgPoolHits=0,imgPoolMisses=0,imgPoolEvicts=0,imgPoolEntries=0,imgPoolDeclines=0;
++  uint64_t dontCareCleared=0,dontCarePreserved=0;
+  };
+  using TelemetryReader = NativeTelemetrySnapshot(*)();
+  static uint64_t clampWallMsToNs(double wallMS) {
+@@ -168,6 +169,8 @@ public:
+   const uint64_t texBytes=reader?snap.texPoolBytes:texturePoolBytes.load();
+   const uint64_t surfHits=reader?snap.surfaceImportHits:surfaceImportHits.load();
+   const uint64_t surfMisses=reader?snap.surfaceImportMisses:surfaceImportMisses.load();
++  const uint64_t dontCareCleared=reader?snap.dontCareCleared:0;
++  const uint64_t dontCarePreserved=reader?snap.dontCarePreserved:0;
+   // Reuse completed-frame GPU timestamps. Completion-window attribution can
+   // straddle report boundaries; overlapping work can exceed one wall interval.
+   // This is compositor timestamp occupancy, not a whole-engine busy counter.
+@@ -180,9 +183,9 @@ public:
+   // skipped/asked per kind
+   if(systemTranslationPolicy().bindSkip && extraLen>=0 && size_t(extraLen)<sizeof extra)snprintf(extra+extraLen,sizeof extra-size_t(extraLen)," bind_skip=push:%llu/%llu,vertex:%llu/%llu,index:%llu/%llu",
+    (unsigned long long)bindPushSkips.load(),(unsigned long long)bindPushCalls.load(),(unsigned long long)bindVertexSkips.load(),(unsigned long long)bindVertexCalls.load(),(unsigned long long)bindIndexSkips.load(),(unsigned long long)bindIndexCalls.load());
+-  fprintf(out,"FUXI MTL: backboardd frames=%llu gpu_ms=%.3f late=%llu failures=%llu sampling_skipped=%llu hz=%.2f window_frames=%llu gpu_busy_est_pct=%.1f tex_pool_hits=%llu tex_pool_misses=%llu tex_pool_trims=%llu tex_pool_bytes=%llu tex_pool_wasted=%llu tex_pool_idle_trims=%llu tex_pool_pressure_trims=%llu tex_pool_reject_full=%llu tex_pool_reject_budget=%llu tex_pool_class_hits=%s tex_pool_class_misses=%s tex_pool_miss_causes=%s slab_hits=%llu slab_grows=%llu slab_grow_cold=%llu slab_grow_frag=%llu slab_grow_full=%llu slab_grow_refused=%llu slab_frees=%llu slab_trims=%llu slab_bytes=%llu slab_free_bytes=%llu buf_pool_hits=%llu buf_pool_misses=%llu buf_pool_trims=%llu buf_pool_bytes=%llu surface_import_hits=%llu surface_import_misses=%llu tex_pool_evicts=%llu p95=%.3f p99=%.3f late_budget_ms=%.3f%s\n",
++  fprintf(out,"FUXI MTL: backboardd frames=%llu gpu_ms=%.3f late=%llu failures=%llu sampling_skipped=%llu hz=%.2f window_frames=%llu gpu_busy_est_pct=%.1f tex_pool_hits=%llu tex_pool_misses=%llu tex_pool_trims=%llu tex_pool_bytes=%llu tex_pool_wasted=%llu tex_pool_idle_trims=%llu tex_pool_pressure_trims=%llu tex_pool_reject_full=%llu tex_pool_reject_budget=%llu tex_pool_class_hits=%s tex_pool_class_misses=%s tex_pool_miss_causes=%s slab_hits=%llu slab_grows=%llu slab_grow_cold=%llu slab_grow_frag=%llu slab_grow_full=%llu slab_grow_refused=%llu slab_frees=%llu slab_trims=%llu slab_bytes=%llu slab_free_bytes=%llu buf_pool_hits=%llu buf_pool_misses=%llu buf_pool_trims=%llu buf_pool_bytes=%llu surface_import_hits=%llu surface_import_misses=%llu tex_pool_evicts=%llu p95=%.3f p99=%.3f late_budget_ms=%.3f dont_care_cleared=%llu dont_care_preserved=%llu%s\n",
+    (unsigned long long)frameCount,count?gpuDelta/1e6/double(count):0.0,(unsigned long long)lateCount,
+-   (unsigned long long)failureCount,(unsigned long long)skippedSamplingDraws.load(),double(count)/span,(unsigned long long)count,busy,(unsigned long long)texHits,(unsigned long long)texMisses,(unsigned long long)texEvicts,(unsigned long long)texBytes,(unsigned long long)texturePoolWasted.load(),(unsigned long long)texturePoolIdleTrims.load(),(unsigned long long)texturePoolPressureTrims.load(),(unsigned long long)texturePoolRejectFull.load(),(unsigned long long)texturePoolRejectBudget.load(),classCounts(texturePoolClassHits).c_str(),classCounts(texturePoolClassMisses).c_str(),causeCounts().c_str(),(unsigned long long)slabHits.load(),(unsigned long long)slabGrows.load(),(unsigned long long)slabGrowCold.load(),(unsigned long long)slabGrowFrag.load(),(unsigned long long)slabGrowFull.load(),(unsigned long long)slabGrowRefused.load(),(unsigned long long)slabFrees.load(),(unsigned long long)slabTrims.load(),(unsigned long long)slabBytes.load(),(unsigned long long)slabFreeBytes.load(),(unsigned long long)bufferPoolHits.load(),(unsigned long long)bufferPoolMisses.load(),(unsigned long long)bufferPoolTrims.load(),(unsigned long long)bufferPoolBytes.load(),(unsigned long long)surfHits,(unsigned long long)surfMisses,(unsigned long long)texEvicts,p95Ms,p99Ms,is120?(1000.0/120.0):(1000.0/60.0),extra);
++   (unsigned long long)failureCount,(unsigned long long)skippedSamplingDraws.load(),double(count)/span,(unsigned long long)count,busy,(unsigned long long)texHits,(unsigned long long)texMisses,(unsigned long long)texEvicts,(unsigned long long)texBytes,(unsigned long long)texturePoolWasted.load(),(unsigned long long)texturePoolIdleTrims.load(),(unsigned long long)texturePoolPressureTrims.load(),(unsigned long long)texturePoolRejectFull.load(),(unsigned long long)texturePoolRejectBudget.load(),classCounts(texturePoolClassHits).c_str(),classCounts(texturePoolClassMisses).c_str(),causeCounts().c_str(),(unsigned long long)slabHits.load(),(unsigned long long)slabGrows.load(),(unsigned long long)slabGrowCold.load(),(unsigned long long)slabGrowFrag.load(),(unsigned long long)slabGrowFull.load(),(unsigned long long)slabGrowRefused.load(),(unsigned long long)slabFrees.load(),(unsigned long long)slabTrims.load(),(unsigned long long)slabBytes.load(),(unsigned long long)slabFreeBytes.load(),(unsigned long long)bufferPoolHits.load(),(unsigned long long)bufferPoolMisses.load(),(unsigned long long)bufferPoolTrims.load(),(unsigned long long)bufferPoolBytes.load(),(unsigned long long)surfHits,(unsigned long long)surfMisses,(unsigned long long)texEvicts,p95Ms,p99Ms,is120?(1000.0/120.0):(1000.0/60.0),(unsigned long long)dontCareCleared,(unsigned long long)dontCarePreserved,extra);
+   fprintf(out,"FUXI MTL: backboardd_pool img_hits=%llu img_misses=%llu img_evicts=%llu img_entries=%llu img_bytes=%llu img_declines=%llu surf_imp=%llu/%llu\n",
+    (unsigned long long)snap.imgPoolHits,(unsigned long long)snap.imgPoolMisses,(unsigned long long)snap.imgPoolEvicts,(unsigned long long)snap.imgPoolEntries,(unsigned long long)texBytes,(unsigned long long)snap.imgPoolDeclines,(unsigned long long)surfHits,(unsigned long long)surfMisses);
+   if(trace)spareTrace->report(out);
+diff --git a/tools/fuxi-metal/BackboardGateTests.cpp b/tools/fuxi-metal/BackboardGateTests.cpp
+index 9cc0d60..1ad2ca0 100644
+--- a/tools/fuxi-metal/BackboardGateTests.cpp
++++ b/tools/fuxi-metal/BackboardGateTests.cpp
+@@ -111,9 +111,25 @@ int main(){
+   if(!line2.empty() && line2.back()=='\n')line2.pop_back();
+   assert(line1.find("FUXI MTL: backboardd frames=1 ")!=std::string::npos);
+   assert(line1.find("late_budget_ms=8.333")!=std::string::npos && line1.find("img_pool_")==std::string::npos);
++  assert(line1.find("dont_care_cleared=0 dont_care_preserved=0")!=std::string::npos);
+   assert(line2=="FUXI MTL: backboardd_pool img_hits=1900 img_misses=2800 img_evicts=2400 img_entries=220 img_bytes=77844480 img_declines=17 surf_imp=264/81");
+   assert(line2.size()<=180);
+   clear(tele);assert(!rmdir(tele));
+  }
++ {
++  char dcpDir[]="/tmp/fuxi-backboard-dcp-XXXXXX";assert(mkdtemp(dcpDir));
++  auto gate=std::make_unique<fuxi::BackboardGate>();
++  assert(gate->admit(bootA,storage(dcpDir)));
++  gate->setTelemetryReader([](){
++   fuxi::BackboardGate::NativeTelemetrySnapshot s{};
++   s.dontCareCleared=7;s.dontCarePreserved=13;
++   return s;
++  });
++  FILE *out=tmpfile();assert(out);
++  gate->reportTo(out,true);
++  rewind(out);char buf[4096]={};size_t n=fread(buf,1,sizeof(buf)-1,out);fclose(out);
++  assert(n>0 && strstr(buf,"dont_care_cleared=7 dont_care_preserved=13")!=nullptr);
++  clear(dcpDir);assert(!rmdir(dcpDir));
++ }
+  puts("PASS: backboardd boot reset, crash strike/deny, good/rearm, runtime fault, exclusive lease, private record integrity, write failure, ForegroundClientGate decoupling and short-line telemetry split");
+ }
+diff --git a/tools/fuxi-metal/ClientSetup.hpp b/tools/fuxi-metal/ClientSetup.hpp
+index acdc7c1..4ab13b1 100644
+--- a/tools/fuxi-metal/ClientSetup.hpp
++++ b/tools/fuxi-metal/ClientSetup.hpp
+@@ -1,5 +1,7 @@
+ /* Fuxi startup policy; design observations credited in metal-m9m.md. */
+ #pragma once
++#include <cctype>
++#include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -47,10 +49,146 @@ template<class Environment> void setupTurnip(Environment env) {
+  env("TU_DEBUG",systemTranslationPolicy().gmem?"nocb,noconcurrentresolves":"sysmem,nocb",0);
+ }
+ inline void setupTurnip(){setupTurnip([](const char *key,const char *value,int overwrite){return setenv(key,value,overwrite);});}
++
++inline bool m2vDcpRangeEqualsIgnoreCase(const char *p,size_t len,const char *lit) {
++ if(!p || !lit)return false;
++ const size_t litLen=strlen(lit);
++ if(len!=litLen)return false;
++ for(size_t i=0;i<len;++i){
++  if(std::tolower(static_cast<unsigned char>(p[i]))!=std::tolower(static_cast<unsigned char>(lit[i])))return false;
++ }
++ return true;
++}
++inline bool m2vDcpProcessAllowed(const char *process) {
++ if(!process || !*process)return false;
++ if(hiddenClient(process) || !clientName(process))return false;
++ const char *slash=strrchr(process,'/');
++ const char *name=slash?slash+1:process;
++ if(!name[0] || hiddenClient(name))return false;
++ for(const char *p=name;*p;){
++  const char *dot=strchr(p,'.');
++  const size_t segLen=dot?size_t(dot-p):strlen(p);
++  if(m2vDcpRangeEqualsIgnoreCase(p,segLen,"SpringBoard") ||
++     m2vDcpRangeEqualsIgnoreCase(p,segLen,"mediaserverd"))return false;
++  if(!dot)break;
++  p=dot+1;
++ }
++ return true;
++}
++inline bool m2vDcpBootValue(const char *args,bool &outValue) {
++ static const char key[]="fuxim2vdcp=";const size_t klen=sizeof(key)-1;
++ unsigned count=0;bool parsed=false,valid=true;
++ if(args)for(const char *p=args;*p;){
++  p+=strspn(p," \t\r\n");size_t n=strcspn(p," \t\r\n");
++  if(n>=klen && !strncmp(p,key,klen)){
++   ++count;
++   if(n==klen+1 && (p[klen]=='0' || p[klen]=='1'))parsed=(p[klen]=='1');
++   else valid=false;
++  }
++  p+=n;
++ }
++ if(count==1 && valid){outValue=parsed;return true;}
++ return false;
++}
++inline bool m2vDcpTuDebugHas(const char *flags,const char *flag) {
++ if(!flags || !*flags || !flag || !*flag)return false;
++ const size_t flen=strlen(flag);
++ for(const char *f=flags;*f;){
++  const char *stop=f;while(*stop && *stop!=',')++stop;
++  if(size_t(stop-f)==flen && !strncmp(f,flag,flen))return true;
++  f=*stop?stop+1:stop;
++ }
++ return false;
++}
++inline bool parseM2vDcpAdtU32(const uint8_t *bytes,size_t len,bool &outValue) {
++ if(!bytes || len!=4)return false;
++ const uint32_t v=uint32_t(bytes[0])|(uint32_t(bytes[1])<<8)|(uint32_t(bytes[2])<<16)|(uint32_t(bytes[3])<<24);
++ if(v>1)return false;
++ outValue=(v==1);return true;
++}
++inline bool systemAdtM2vDcp(bool &outValue) {
++ outValue=false;
++#if defined(FUXI_MTL_HOST_TEST) || !defined(__APPLE__)
++ const char *test=getenv("FUXI_MTL_TEST_ADT_M2V_DCP");
++ if(!test || !*test)return false;
++ if(!strcmp(test,"1")){outValue=true;return true;}
++ if(!strcmp(test,"0")){outValue=false;return true;}
++ return false;
++#else
++ void *io=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_NOW|RTLD_LOCAL);
++ void *cf=dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",RTLD_NOW|RTLD_LOCAL);
++ bool ok=false;
++ if(io && cf){
++  auto entryFromPath=(uint32_t(*)(uint32_t,const char *))dlsym(io,"IORegistryEntryFromPath");
++  auto copyProp=(const void *(*)(uint32_t,const void *,const void *,uint32_t))dlsym(io,"IORegistryEntryCreateCFProperty");
++  auto objRelease=(int(*)(uint32_t))dlsym(io,"IOObjectRelease");
++  auto cfStrCreate=(const void *(*)(const void *,const char *,uint32_t))dlsym(cf,"CFStringCreateWithCString");
++  auto cfRelease=(void(*)(const void *))dlsym(cf,"CFRelease");
++  auto cfGetTypeID=(unsigned long(*)(const void *))dlsym(cf,"CFGetTypeID");
++  auto cfDataTypeID=(unsigned long(*)())dlsym(cf,"CFDataGetTypeID");
++  auto cfDataLen=(long(*)(const void *))dlsym(cf,"CFDataGetLength");
++  auto cfDataPtr=(const uint8_t *(*)(const void *))dlsym(cf,"CFDataGetBytePtr");
++  auto cfNumberTypeID=(unsigned long(*)())dlsym(cf,"CFNumberGetTypeID");
++  auto cfNumberVal=(int(*)(const void *,long,void *))dlsym(cf,"CFNumberGetValue");
++  if(entryFromPath && copyProp && objRelease && cfStrCreate && cfRelease && cfGetTypeID){
++   uint32_t chosen=entryFromPath(0,"IODeviceTree:/chosen");
++   if(chosen){
++    const void *key=cfStrCreate(nullptr,"fuxi,m2v-dcp",0x08000100u);
++    if(key){
++     const void *val=copyProp(chosen,key,nullptr,0);
++     if(val){
++      unsigned long tid=cfGetTypeID(val);
++      if(cfDataTypeID && cfDataLen && cfDataPtr && tid==cfDataTypeID()){
++       long n=cfDataLen(val);
++       if(n>0)ok=parseM2vDcpAdtU32(cfDataPtr(val),size_t(n),outValue);
++      } else if(cfNumberTypeID && cfNumberVal && tid==cfNumberTypeID()){
++       int64_t num=-1;
++       if(cfNumberVal(val,4,&num) && (num==0 || num==1)){outValue=(num==1);ok=true;}
++      }
++      cfRelease(val);
++     }
++     cfRelease(key);
++    }
++    objRelease(chosen);
++   }
++  }
++ }
++ if(io)dlclose(io);
++ if(cf)dlclose(cf);
++ return ok;
++#endif
++}
++inline bool resolveDontCarePreserve(bool admitted,const char *process,const char *existingEnv,const char *bootargs,bool adtPresent,bool adtValue,const char *&source) {
++ if(!admitted || !m2vDcpProcessAllowed(process)){source="denied";return false;}
++ if(existingEnv!=nullptr){source="env";return false;}
++ bool bootFlag=false;
++ if(m2vDcpBootValue(bootargs,bootFlag)){source="bootarg";return bootFlag;}
++ char tuFlags[128]={};
++ if(tuDebugBootValue(bootargs,tuFlags,sizeof(tuFlags)) && m2vDcpTuDebugHas(tuFlags,"dcpreserve")){source="fuxitudebug";return true;}
++ if(adtPresent){source="adt";return adtValue;}
++ source="default";return false;
++}
++template<class Environment> void setupDontCarePreserve(bool admitted,const char *process,Environment env) {
++ if(!admitted || !m2vDcpProcessAllowed(process))return;
++ char args[4096]={};
++#if defined(FUXI_MTL_HOST_TEST) || !defined(__APPLE__)
++ const char *test=getenv("FUXI_MTL_TEST_BOOTARGS");if(test)snprintf(args,sizeof(args),"%s",test);
++#else
++ systemString("kern.bootargs",args,sizeof(args));
++#endif
++ bool adtValue=false;
++ const bool adtPresent=systemAdtM2vDcp(adtValue);
++ const char *source="default";
++ if(resolveDontCarePreserve(admitted,process,getenv("FUXI_M2V_DONT_CARE_PRESERVE"),args,adtPresent,adtValue,source)){
++  env("FUXI_M2V_DONT_CARE_PRESERVE","1",1);
++  fprintf(stderr,"FUXI MTL: m2v dont_care_preserve=1 source=%s process=%s\n",source,process);
++ }
++}
+ template<class Environment,class Preference>
+ void setupMetalClient(bool admitted,const char *process,Environment env,Preference preference) {
+  if(!admitted)return;
+  setupTurnip(env);
++ setupDontCarePreserve(admitted,process,env);
+  if(!strcmp(process,"backboardd")){
+   env("CA_DISABLE_FRAMEBUFFER_COMPRESSION","1",1);
+   preference("CAEnableFramebufferCompression");
+diff --git a/tools/fuxi-metal/ClientSetupTests.cpp b/tools/fuxi-metal/ClientSetupTests.cpp
+index 1ee924e..5a8e14b 100644
+--- a/tools/fuxi-metal/ClientSetupTests.cpp
++++ b/tools/fuxi-metal/ClientSetupTests.cpp
+@@ -25,5 +25,57 @@ int main(){
+  assert(!fuxi::tuDebugBootValue("fuxitudebug=",flags,sizeof(flags)) && !fuxi::tuDebugBootValue("fuxitudebug=Gmem",flags,sizeof(flags)));
+  assert(!fuxi::tuDebugBootValue("fuxitudebug=gmem;nocb",flags,sizeof(flags)) && !fuxi::tuDebugBootValue("xfuxitudebug=gmem",flags,sizeof(flags)));
+  assert(!fuxi::tuDebugBootValue("fuxitudebug=gmem,nocb",flags,6) && !fuxi::tuDebugBootValue(nullptr,flags,sizeof(flags)));
+- puts("PASS: admitted-only startup, sysmem/nocb default and override, render-server/client compression policy via hooks, fuxitudebug parsing");
++ const char *src=nullptr;
++ assert(!fuxi::resolveDontCarePreserve(false,"backboardd",nullptr,"fuxim2vdcp=1",true,true,src));
++ assert(!fuxi::resolveDontCarePreserve(true,"SpringBoard",nullptr,"fuxim2vdcp=1",true,true,src));
++ assert(!fuxi::resolveDontCarePreserve(true,"mediaserverd",nullptr,"fuxim2vdcp=1",true,true,src));
++ assert(!fuxi::resolveDontCarePreserve(true,"PosterBoard",nullptr,"fuxim2vdcp=1",true,true,src));
++ assert(!fuxi::resolveDontCarePreserve(true,"com.apple.SpringBoard",nullptr,"fuxim2vdcp=1",true,true,src) && !strcmp(src,"denied"));
++ assert(!fuxi::resolveDontCarePreserve(true,"com.apple.SpringBoard",nullptr,"",true,true,src) && !strcmp(src,"denied"));
++ assert(!fuxi::resolveDontCarePreserve(true,"COM.APPLE.SPRINGBOARD",nullptr,"fuxim2vdcp=1",true,true,src) && !strcmp(src,"denied"));
++ assert(!fuxi::resolveDontCarePreserve(true,"COM.APPLE.SPRINGBOARD",nullptr,"",true,true,src) && !strcmp(src,"denied"));
++ assert(!fuxi::resolveDontCarePreserve(true,"com.apple.mediaserverd",nullptr,"fuxim2vdcp=1",true,true,src) && !strcmp(src,"denied"));
++ assert(!fuxi::resolveDontCarePreserve(true,"com.apple.mediaserverd",nullptr,"",true,true,src) && !strcmp(src,"denied"));
++ assert(!fuxi::resolveDontCarePreserve(true,"COM.APPLE.MEDIASERVERD",nullptr,"fuxim2vdcp=1",true,true,src) && !strcmp(src,"denied"));
++ assert(!fuxi::resolveDontCarePreserve(true,"/System/Library/CoreServices/com.apple.SpringBoard",nullptr,"fuxim2vdcp=1",true,true,src) && !strcmp(src,"denied"));
++ assert(fuxi::resolveDontCarePreserve(true,"com.apple.Maps",nullptr,"fuxim2vdcp=1",false,false,src) && !strcmp(src,"bootarg"));
++ assert(fuxi::resolveDontCarePreserve(true,"com.apple.Maps",nullptr,"",true,true,src) && !strcmp(src,"adt"));
++ assert(!fuxi::resolveDontCarePreserve(true,"backboardd","1","fuxim2vdcp=1",true,true,src) && !strcmp(src,"env"));
++ assert(!fuxi::resolveDontCarePreserve(true,"backboardd",nullptr,"fuxim2vdcp=0 fuxitudebug=dcpreserve",true,true,src) && !strcmp(src,"bootarg"));
++ assert(fuxi::resolveDontCarePreserve(true,"backboardd",nullptr,"fuxitudebug=nocb,dcpreserve",true,false,src) && !strcmp(src,"fuxitudebug"));
++ assert(fuxi::resolveDontCarePreserve(true,"Maps",nullptr,"",true,true,src) && !strcmp(src,"adt"));
++ assert(!fuxi::resolveDontCarePreserve(true,"Maps",nullptr,"",false,false,src) && !strcmp(src,"default"));
++ const uint8_t adtOne[4]={1,0,0,0},adtZero[4]={0,0,0,0},adtTwo[4]={2,0,0,0};
++ bool adtFlag=false;
++ assert(fuxi::parseM2vDcpAdtU32(adtOne,4,adtFlag) && adtFlag);
++ assert(fuxi::parseM2vDcpAdtU32(adtZero,4,adtFlag) && !adtFlag);
++ assert(!fuxi::parseM2vDcpAdtU32(adtTwo,4,adtFlag) && !fuxi::parseM2vDcpAdtU32(adtOne,3,adtFlag));
++ unsetenv("FUXI_M2V_DONT_CARE_PRESERVE");
++ setenv("FUXI_MTL_TEST_ADT_M2V_DCP","1",1);
++ unsetenv("FUXI_MTL_TEST_BOOTARGS");
++ values.clear();preferences.clear();
++ fuxi::setupMetalClient(true,"backboardd",env,pref);
++ assert(values.at("FUXI_M2V_DONT_CARE_PRESERVE")=="1");
++ values.clear();preferences.clear();
++ fuxi::setupMetalClient(true,"PosterBoard",env,pref);
++ assert(values.count("FUXI_M2V_DONT_CARE_PRESERVE")==0);
++ values.clear();preferences.clear();
++ fuxi::setupMetalClient(true,"com.apple.SpringBoard",env,pref);
++ assert(values.count("FUXI_M2V_DONT_CARE_PRESERVE")==0);
++ values.clear();preferences.clear();
++ fuxi::setupMetalClient(true,"com.apple.mediaserverd",env,pref);
++ assert(values.count("FUXI_M2V_DONT_CARE_PRESERVE")==0);
++ values.clear();preferences.clear();
++ fuxi::setupMetalClient(true,"COM.APPLE.SPRINGBOARD",env,pref);
++ assert(values.count("FUXI_M2V_DONT_CARE_PRESERVE")==0);
++ unsetenv("FUXI_MTL_TEST_ADT_M2V_DCP");
++ setenv("FUXI_MTL_TEST_BOOTARGS","fuxim2vdcp=1",1);
++ values.clear();preferences.clear();
++ fuxi::setupMetalClient(true,"com.apple.SpringBoard",env,pref);
++ assert(values.count("FUXI_M2V_DONT_CARE_PRESERVE")==0);
++ values.clear();preferences.clear();
++ fuxi::setupMetalClient(true,"com.apple.mediaserverd",env,pref);
++ assert(values.count("FUXI_M2V_DONT_CARE_PRESERVE")==0);
++ unsetenv("FUXI_MTL_TEST_BOOTARGS");
++ puts("PASS: admitted-only startup, sysmem/nocb default and override, render-server/client compression policy via hooks, fuxitudebug parsing, m2v dont-care preserve setup");
+ }
+diff --git a/tools/fuxi-metal/Frontend.mm b/tools/fuxi-metal/Frontend.mm
+index 08a54a6..36ca3f9 100644
+--- a/tools/fuxi-metal/Frontend.mm
++++ b/tools/fuxi-metal/Frontend.mm
+@@ -1740,6 +1740,8 @@ static NSString *surfaceDescriptorText(IOSurfaceRef surface,NSUInteger plane){
+     snap.imgPoolEvicts=nativeMetric(13);
+     snap.imgPoolEntries=nativeMetric(14);
+     snap.imgPoolDeclines=nativeMetric(16);
++    snap.dontCareCleared=nativeMetric(17);
++    snap.dontCarePreserved=nativeMetric(18);
+     return snap;
+    });
+   }

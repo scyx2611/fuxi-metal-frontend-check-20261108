@@ -1,0 +1,431 @@
+diff --git a/FuxiDontCarePreserve.h b/FuxiDontCarePreserve.h
+new file mode 100644
+index 0000000..b8d782c
+--- /dev/null
++++ b/FuxiDontCarePreserve.h
+@@ -0,0 +1,222 @@
++// SPDX-License-Identifier: MIT
++// Policy resolution for FUXI_M2V_DONT_CARE_PRESERVE (metal2vulkan patch 0030)
++// and defensive process filtering (U-026/B-019). Pure C++17 so Linux/macOS host
++// ASan/UBSan unit tests can compile and verify the exact production logic.
++#pragma once
++
++#include <cctype>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++enum class FuxiDcpSource : uint8_t {
++    DeniedProcess = 0,
++    ExistingEnv = 1,
++    BootArg = 2,
++    TuDebugFlag = 3,
++    AdtChosen = 4,
++    DefaultOff = 5,
++};
++
++struct FuxiDcpDecision {
++    bool enabled = false;
++    bool shouldSetenv = false;
++    FuxiDcpSource source = FuxiDcpSource::DefaultOff;
++};
++
++inline const char *fuxiDcpBaseName(const char *raw) {
++    if (!raw || !*raw) return "";
++    const char *slash = std::strrchr(raw, '/');
++    return slash ? slash + 1 : raw;
++}
++
++inline bool fuxiDcpEqualsIgnoreCase(const char *a, const char *b) {
++    if (!a || !b) return false;
++    while (*a && *b) {
++        if (std::tolower(static_cast<unsigned char>(*a)) !=
++            std::tolower(static_cast<unsigned char>(*b))) {
++            return false;
++        }
++        ++a;
++        ++b;
++    }
++    return *a == 0 && *b == 0;
++}
++
++inline bool fuxiDcpContainsIgnoreCase(const char *haystack, const char *needle) {
++    if (!haystack || !needle || !*needle) return false;
++    const size_t nlen = std::strlen(needle);
++    for (const char *p = haystack; *p; ++p) {
++        size_t i = 0;
++        while (i < nlen && p[i] &&
++               std::tolower(static_cast<unsigned char>(p[i])) ==
++                   std::tolower(static_cast<unsigned char>(needle[i]))) {
++            ++i;
++        }
++        if (i == nlen) return true;
++    }
++    return false;
++}
++
++inline bool fuxiDcpRangeEqualsIgnoreCase(const char *p, size_t len, const char *lit) {
++    if (!p || !lit) return false;
++    const size_t litLen = std::strlen(lit);
++    if (len != litLen) return false;
++    for (size_t i = 0; i < len; ++i) {
++        if (std::tolower(static_cast<unsigned char>(p[i])) !=
++            std::tolower(static_cast<unsigned char>(lit[i]))) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// U-026/B-019 defense-in-depth: never inject into SpringBoard, mediaserverd, or *poster*
++// (including dot-separated bundle IDs such as com.apple.SpringBoard / com.apple.mediaserverd).
++inline bool fuxiDontCareProcessAllowed(const char *rawProcess) {
++    const char *name = fuxiDcpBaseName(rawProcess);
++    if (!name[0]) return false;
++    if (fuxiDcpEqualsIgnoreCase(name, "SpringBoard") ||
++        fuxiDcpEqualsIgnoreCase(name, "mediaserverd")) {
++        return false;
++    }
++    if (fuxiDcpContainsIgnoreCase(name, "poster")) return false;
++    for (const char *p = name; *p;) {
++        const char *dot = std::strchr(p, '.');
++        const size_t segLen = dot ? static_cast<size_t>(dot - p) : std::strlen(p);
++        if (fuxiDcpRangeEqualsIgnoreCase(p, segLen, "SpringBoard") ||
++            fuxiDcpRangeEqualsIgnoreCase(p, segLen, "mediaserverd")) {
++            return false;
++        }
++        if (!dot) break;
++        p = dot + 1;
++    }
++    return true;
++}
++
++// Parse exact single token `fuxim2vdcp=0|1`. Duplicate or malformed tokens return false (ignored).
++inline bool fuxiParseBootFlag01(const char *args, const char *keyPrefix, bool &outValue) {
++    if (!args || !keyPrefix || !*keyPrefix) return false;
++    const size_t klen = std::strlen(keyPrefix);
++    unsigned count = 0;
++    bool parsed = false;
++    bool valid = true;
++    for (const char *p = args; *p;) {
++        p += std::strspn(p, " \t\r\n");
++        const size_t n = std::strcspn(p, " \t\r\n");
++        if (n >= klen && std::strncmp(p, keyPrefix, klen) == 0) {
++            ++count;
++            if (n == klen + 1 && (p[klen] == '0' || p[klen] == '1')) {
++                parsed = (p[klen] == '1');
++            } else {
++                valid = false;
++            }
++        }
++        p += n;
++    }
++    if (count == 1 && valid) {
++        outValue = parsed;
++        return true;
++    }
++    return false;
++}
++
++// True when `args` holds a single valid `fuxitudebug=<comma-list>` token containing `flag`.
++inline bool fuxiDcpTuDebugHasFlag(const char *args, const char *flag) {
++    if (!args || !flag || !*flag) return false;
++    static constexpr char kKey[] = "fuxitudebug=";
++    static constexpr size_t kKeyLen = sizeof(kKey) - 1;
++    const size_t flen = std::strlen(flag);
++    unsigned count = 0;
++    bool found = false;
++    bool valid = true;
++    for (const char *at = args; *at;) {
++        at += std::strspn(at, " \t\r\n");
++        const size_t n = std::strcspn(at, " \t\r\n");
++        if (n > kKeyLen && std::strncmp(at, kKey, kKeyLen) == 0) {
++            ++count;
++            bool localFound = false;
++            const char *f = at + kKeyLen;
++            const char *end = at + n;
++            while (f < end) {
++                const char *stop = f;
++                while (stop < end && *stop != ',') ++stop;
++                if (static_cast<size_t>(stop - f) == flen && std::strncmp(f, flag, flen) == 0) {
++                    localFound = true;
++                }
++                f = (stop < end) ? (stop + 1) : end;
++            }
++            found = localFound;
++        } else if (n == kKeyLen && std::strncmp(at, kKey, kKeyLen) == 0) {
++            ++count;
++            valid = false;
++        }
++        at += n;
++    }
++    return count == 1 && valid && found;
++}
++
++// Parse little-endian u32 ADT property (4 bytes, value 0 or 1; other lengths/values fail closed).
++inline bool fuxiParseAdtU32Flag(const uint8_t *bytes, size_t len, bool &outValue) {
++    if (!bytes || len != 4) return false;
++    const uint32_t v = static_cast<uint32_t>(bytes[0]) |
++                       (static_cast<uint32_t>(bytes[1]) << 8) |
++                       (static_cast<uint32_t>(bytes[2]) << 16) |
++                       (static_cast<uint32_t>(bytes[3]) << 24);
++    if (v > 1) return false;
++    outValue = (v == 1);
++    return true;
++}
++
++inline const char *fuxiDcpSourceName(FuxiDcpSource src) {
++    switch (src) {
++        case FuxiDcpSource::DeniedProcess: return "denied-process";
++        case FuxiDcpSource::ExistingEnv: return "env";
++        case FuxiDcpSource::BootArg: return "bootarg";
++        case FuxiDcpSource::TuDebugFlag: return "fuxitudebug";
++        case FuxiDcpSource::AdtChosen: return "adt";
++        case FuxiDcpSource::DefaultOff: return "default";
++    }
++    return "unknown";
++}
++
++// Precedence: ExistingEnv > BootArg (fuxim2vdcp=0|1) > TuDebugFlag (dcpreserve) > AdtChosen (fuxi,m2v-dcp) > DefaultOff.
++inline FuxiDcpDecision fuxiResolveDontCarePreserve(
++    const char *rawProcess,
++    const char *existingEnv,
++    const char *bootargs,
++    bool adtPresent,
++    bool adtValue) {
++    if (!fuxiDontCareProcessAllowed(rawProcess)) {
++        return {false, false, FuxiDcpSource::DeniedProcess};
++    }
++    if (existingEnv != nullptr) {
++        return {std::strcmp(existingEnv, "0") != 0, false, FuxiDcpSource::ExistingEnv};
++    }
++    bool bootFlag = false;
++    if (fuxiParseBootFlag01(bootargs, "fuxim2vdcp=", bootFlag)) {
++        return {bootFlag, bootFlag, FuxiDcpSource::BootArg};
++    }
++    if (fuxiDcpTuDebugHasFlag(bootargs, "dcpreserve")) {
++        return {true, true, FuxiDcpSource::TuDebugFlag};
++    }
++    if (adtPresent) {
++        return {adtValue, adtValue, FuxiDcpSource::AdtChosen};
++    }
++    return {false, false, FuxiDcpSource::DefaultOff};
++}
++
++inline FuxiDcpDecision fuxiApplyDontCarePreserveDecision(
++    const char *rawProcess,
++    const char *bootargs,
++    bool adtPresent,
++    bool adtValue) {
++    const char *existing = std::getenv("FUXI_M2V_DONT_CARE_PRESERVE");
++    const FuxiDcpDecision d = fuxiResolveDontCarePreserve(
++        rawProcess, existing, bootargs, adtPresent, adtValue);
++    if (d.enabled && d.shouldSetenv) {
++        setenv("FUXI_M2V_DONT_CARE_PRESERVE", "1", 1);
++    }
++    return d;
++}
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 27f83c8..5a7e2cf 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -32,6 +32,7 @@
+ #include <execinfo.h>
+ #include "FuxiNocopyObservation.h"
+ #include "FuxiTilePipelineGuard.h"
++#include "FuxiDontCarePreserve.h"
+ #include <mach/mach.h>
+ #include "bridge/NativeMetalObjects.h"
+ #include "NativeBridgeMetalFrontend.h"
+@@ -194,6 +195,71 @@ static std::string fuxiTurnipLoader(const char *loader) {
+  fprintf(stderr,"FUXI TURNIP: loader=%s\n",hybrid.c_str());
+  return hybrid;
+ }
++static bool fuxiReadChosenAdtBool(const char *propName,bool &outValue) {
++ outValue=false;
++#if TARGET_OS_IPHONE
++ if(!propName || !*propName)return false;
++ void *io=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_NOW|RTLD_LOCAL);
++ void *cf=dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",RTLD_NOW|RTLD_LOCAL);
++ bool ok=false;
++ if(io && cf) {
++  auto entryFromPath=(uint32_t(*)(uint32_t,const char *))dlsym(io,"IORegistryEntryFromPath");
++  auto copyProp=(const void *(*)(uint32_t,const void *,const void *,uint32_t))dlsym(io,"IORegistryEntryCreateCFProperty");
++  auto objRelease=(int(*)(uint32_t))dlsym(io,"IOObjectRelease");
++  auto cfStrCreate=(const void *(*)(const void *,const char *,uint32_t))dlsym(cf,"CFStringCreateWithCString");
++  auto cfRelease=(void(*)(const void *))dlsym(cf,"CFRelease");
++  auto cfGetTypeID=(unsigned long(*)(const void *))dlsym(cf,"CFGetTypeID");
++  auto cfDataTypeID=(unsigned long(*)())dlsym(cf,"CFDataGetTypeID");
++  auto cfDataLen=(long(*)(const void *))dlsym(cf,"CFDataGetLength");
++  auto cfDataPtr=(const uint8_t *(*)(const void *))dlsym(cf,"CFDataGetBytePtr");
++  auto cfNumberTypeID=(unsigned long(*)())dlsym(cf,"CFNumberGetTypeID");
++  auto cfNumberVal=(int(*)(const void *,long,void *))dlsym(cf,"CFNumberGetValue");
++  if(entryFromPath && copyProp && objRelease && cfStrCreate && cfRelease && cfGetTypeID) {
++   const uint32_t chosen=entryFromPath(0,"IODeviceTree:/chosen");
++   if(chosen) {
++    const void *key=cfStrCreate(nullptr,propName,0x08000100u);
++    if(key) {
++     const void *val=copyProp(chosen,key,nullptr,0);
++     if(val) {
++      const unsigned long tid=cfGetTypeID(val);
++      if(cfDataTypeID && cfDataLen && cfDataPtr && tid==cfDataTypeID()) {
++       const long n=cfDataLen(val);
++       if(n>0)ok=fuxiParseAdtU32Flag(cfDataPtr(val),(size_t)n,outValue);
++      } else if(cfNumberTypeID && cfNumberVal && tid==cfNumberTypeID()) {
++       int64_t num=-1;
++       if(cfNumberVal(val,4,&num) && (num==0 || num==1)){outValue=(num==1);ok=true;}
++      }
++      cfRelease(val);
++     }
++     cfRelease(key);
++    }
++    objRelease(chosen);
++   }
++  }
++ }
++ if(io)dlclose(io);
++ if(cf)dlclose(cf);
++ return ok;
++#else
++ (void)propName;
++ return false;
++#endif
++}
++static void fuxiApplyDontCarePreservePolicy() {
++ static std::once_flag once;
++ std::call_once(once,[]{
++  const char *proc=getprogname();
++  char args[4096]={};size_t size=sizeof(args)-1;
++  if(sysctlbyname("kern.bootargs",args,&size,nullptr,0)!=0)args[0]=0;
++  bool adtValue=false;
++  const bool adtPresent=fuxiReadChosenAdtBool("fuxi,m2v-dcp",adtValue);
++  const FuxiDcpDecision decision=fuxiApplyDontCarePreserveDecision(proc,args,adtPresent,adtValue);
++  if(decision.enabled || decision.source!=FuxiDcpSource::DefaultOff) {
++   fprintf(stderr,"FUXI M2V: dont_care_preserve=%d source=%s process=%s\n",
++    decision.enabled?1:0,fuxiDcpSourceName(decision.source),fuxiDcpBaseName(proc));
++  }
++ });
++}
+ struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;bool storedSurface;};
+ // Frame diagnostics (patch 0017, always on, report only): per display frame (a commit that stored an IOSurface), the time from
+ // the command buffer's creation to its commit, the gap since the previous frame's commit in display periods, and what the
+@@ -236,6 +302,11 @@ static void fuxiFrameNote(uint64_t committedUs,uint64_t encodeUs,const EncodedWo
+    name,c.n,c.encodeUs/n,c.draws/n,c.passes/n,c.makeUs/n,c.textures,c.buffers,c.pipelines,c.imports);
+  };
+  line("heavy",f.heavy);line("light",f.light);
++ if(gDevice) {
++  fprintf(stderr,"FUXI M2V: dont_care preserved=%llu cleared=%llu\n",
++   (unsigned long long)nmb_device_dont_care_preserved_attachments(gDevice),
++   (unsigned long long)nmb_device_dont_care_cleared_attachments(gDevice));
++ }
+  const uint64_t last=f.lastUs;f=FrameStats();f.lastUs=last;
+ }
+ static bool fuxiIsTelemetryClient() {
+@@ -277,6 +348,8 @@ static void fuxiMapsTelemetryNote(NmbDevice *device) {
+  const uint64_t turnipNativeRes=device?nmb_device_turnip_native_resolve_passes(device):0;
+  const uint64_t shaderRes=device?nmb_device_shader_resolve_passes(device):0;
+  const uint64_t turnipResDontCare=device?nmb_device_turnip_resolve_dont_care_stores(device):0;
++ const uint64_t dontCarePreserved=device?nmb_device_dont_care_preserved_attachments(device):0;
++ const uint64_t dontCareCleared=device?nmb_device_dont_care_cleared_attachments(device):0;
+  const uint64_t p0=gMapsPresent0.load(std::memory_order_relaxed);
+  const uint64_t pt=gMapsPresentAtTime.load(std::memory_order_relaxed);
+  const uint64_t pd=gMapsPresentMinDur.load(std::memory_order_relaxed);
+@@ -289,7 +362,7 @@ static void fuxiMapsTelemetryNote(NmbDevice *device) {
+   "present(tot/0/t/d)=%llu/%llu/%llu/%llu msaa(p/max)=%llu/%llu "
+   "texview(ok/surf/ref)=%llu/%llu/%llu sz1125(mk/c/r/b/p)=%llu/%llu/%llu/%llu/%llu "
+   "use_res=%llu/%llu use_heap=%llu/%llu mbar(s/r)=%llu/%llu "
+-  "vkpipe_fail=%llu m2v_warn=%llu null_draws=%llu turnip_res(nat/sh/dc)=%llu/%llu/%llu\n",
++  "vkpipe_fail=%llu m2v_warn=%llu null_draws=%llu turnip_res(nat/sh/dc)=%llu/%llu/%llu dont_care(p/c)=%llu/%llu\n",
+   (unsigned long long)cb,(unsigned long long)gMapsEmptyCbs.load(std::memory_order_relaxed),
+   (unsigned long long)gMapsRenderPasses.load(std::memory_order_relaxed),
+   (unsigned long long)gMapsDraws.load(std::memory_order_relaxed),
+@@ -329,7 +402,8 @@ static void fuxiMapsTelemetryNote(NmbDevice *device) {
+   (unsigned long long)gMapsBarrierScopeCalls.load(std::memory_order_relaxed),
+   (unsigned long long)gMapsBarrierResourceCalls.load(std::memory_order_relaxed),
+   (unsigned long long)work[4],(unsigned long long)work[6],(unsigned long long)nullDraws,
+-  (unsigned long long)turnipNativeRes,(unsigned long long)shaderRes,(unsigned long long)turnipResDontCare);
++  (unsigned long long)turnipNativeRes,(unsigned long long)shaderRes,(unsigned long long)turnipResDontCare,
++  (unsigned long long)dontCarePreserved,(unsigned long long)dontCareCleared);
+ }
+ struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
+ static CommitRecord gCommitRing[32];
+@@ -3583,6 +3657,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+ #endif
+ 
+  gMissing=missing;gInFlight=[NSMutableSet set];gSplitOpen=[NSMutableSet set];
++ fuxiApplyDontCarePreservePolicy();
+  const std::string turnip=fuxiTurnipLoader(loader);
+  gDevice=nmb_device_open(loader?turnip.c_str():nullptr,cache);
+  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
+@@ -3784,6 +3859,10 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
+   row("V texpool hit=%llu miss=%llu evict=%llu ent=%llu kb=%llu",
+    (unsigned long long)pool.hits,(unsigned long long)pool.misses,(unsigned long long)pool.evicts,
+    (unsigned long long)pool.entries,(unsigned long long)(pool.bytes>>10));
++ if(gDevice)
++  row("V dont_care pres=%llu clr=%llu",
++   (unsigned long long)nmb_device_dont_care_preserved_attachments(gDevice),
++   (unsigned long long)nmb_device_dont_care_cleared_attachments(gDevice));
+  {
+   std::lock_guard<std::mutex> lock(gProblemLock);
+   char formats[160];native_bridge_metal_formats_locked(formats,sizeof formats);row("F %.86s",formats);
+@@ -3821,6 +3900,8 @@ extern "C" uint64_t fuxi_native_metal_metric(unsigned index){
+  if(index==9)return gSurfaceTexCacheMisses.load();
+  if(index==10)return gSurfaceTexCacheEvicts.load();
+  if(!gDevice)return 0;
++ if(index==17)return nmb_device_dont_care_cleared_attachments(gDevice);
++ if(index==18)return nmb_device_dont_care_preserved_attachments(gDevice);
+  if(index==0 || index==1){
+   uint64_t work[10]={};
+   if(!nmb_device_work_stats(gDevice,work))return 0;
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index ef172f1..a979050 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -43,6 +43,8 @@ uint64_t nmb_device_skipped_null_draws(const NmbDevice *);
+ uint64_t nmb_device_turnip_native_resolve_passes(const NmbDevice *);
+ uint64_t nmb_device_shader_resolve_passes(const NmbDevice *);
+ uint64_t nmb_device_turnip_resolve_dont_care_stores(const NmbDevice *);
++uint64_t nmb_device_dont_care_cleared_attachments(const NmbDevice *);
++uint64_t nmb_device_dont_care_preserved_attachments(const NmbDevice *);
+ /* Artifact lookups and driver pipeline records are separate cache layers. */
+ struct NmbShaderCacheStats {
+     uint64_t hits, misses, rejected, read_failures, writes, write_failures, evictions;
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 8e011d6..7584e6b 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -313,6 +313,24 @@ pub extern "C" fn nmb_device_turnip_resolve_dont_care_stores(device: *const NmbD
+     })
+ }
+ 
++/// Number of non-memoryless stored `DontCare` attachments converted to `LoadAction::Clear` (m2v patch 0030).
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_dont_care_cleared_attachments(device: *const NmbDevice) -> u64 {
++    guard(0, || {
++        let _ = get(device)?;
++        Ok(metal2vulkan_runtime::dont_care_cleared_attachments())
++    })
++}
++
++/// Number of non-memoryless stored `DontCare` attachments preserved as `LoadAction::Load` (m2v patch 0030).
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_dont_care_preserved_attachments(device: *const NmbDevice) -> u64 {
++    guard(0, || {
++        let _ = get(device)?;
++        Ok(metal2vulkan_runtime::dont_care_preserved_attachments())
++    })
++}
++
+ /// Separate artifact and driver-record counters, mirroring the C ABI.
+ #[repr(C)]
+ pub struct NmbShaderCacheStats {
+@@ -3829,6 +3847,8 @@ mod m43_tests {
+         assert_eq!(nmb_device_turnip_native_resolve_passes(std::ptr::null()), 0);
+         assert_eq!(nmb_device_shader_resolve_passes(std::ptr::null()), 0);
+         assert_eq!(nmb_device_turnip_resolve_dont_care_stores(std::ptr::null()), 0);
++        assert_eq!(nmb_device_dont_care_cleared_attachments(std::ptr::null()), 0);
++        assert_eq!(nmb_device_dont_care_preserved_attachments(std::ptr::null()), 0);
+         assert!(nmb_texture_new_view_ex(std::ptr::null_mut(), 70, 2, std::ptr::null(), std::ptr::null(), true, std::ptr::null(), true, 1, true).is_null());
+         nmb_texture_view_info(std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+     }

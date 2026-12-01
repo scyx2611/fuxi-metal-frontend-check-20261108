@@ -1,0 +1,485 @@
+diff --git a/crates/metal2vulkan-runtime/src/image_pool.rs b/crates/metal2vulkan-runtime/src/image_pool.rs
+index 6bd1ee8..92c6bd5 100644
+--- a/crates/metal2vulkan-runtime/src/image_pool.rs
++++ b/crates/metal2vulkan-runtime/src/image_pool.rs
+@@ -9,11 +9,11 @@
+ //!   `DeviceShared::memory`. Entries to destroy are drained/evicted out of the mutex first and
+ //!   destroyed lock-free via [`destroy_entries`], strictly destroying each `VkImage` before freeing
+ //!   its [`Placement`].
+-//! - **Split budgets & TTL.** Bounded overall by [`IMAGE_POOL_TTL`] (30 s), [`MAX_POOL_BYTES`]
+-//!   (88 MiB), [`MAX_POOL_IMAGES`] (256), and [`MAX_POOL_ENTRY_BYTES`] (48 MiB), partitioned into
++//! - **Split budgets & TTL.** Bounded overall by [`IMAGE_POOL_TTL`] (45 s), [`MAX_POOL_BYTES`]
++//!   (104 MiB), [`MAX_POOL_IMAGES`] (320), and [`MAX_POOL_ENTRY_BYTES`] (48 MiB), partitioned into
+ //!   a small-texture zone (`<= 1 MiB`, capped at [`MAX_SMALL_IMAGES`] = 192 / [`MAX_SMALL_BYTES`] =
+-//!   40 MiB) and a large-texture zone (`> 1 MiB`), with bounded cross-zone LRU fallback when total
+-//!   pool limits are exceeded and `MAX_HOT_BUDGET_EVICTS_PER_OP` (8) rejection.
++//!   32 MiB) and a large-texture zone (`> 1 MiB`, retaining >= 72 MiB / 128 slots free of small
++//!   crowding), with bounded cross-zone LRU fallback and `MAX_HOT_BUDGET_EVICTS_PER_OP` (16).
+ 
+ use crate::device::lock;
+ use crate::memory::{Memory, MemoryClass, Placement};
+@@ -25,13 +25,13 @@ use std::sync::Mutex;
+ use std::time::{Duration, Instant};
+ 
+ /// Time-to-live of an idle pooled `VkImage` before automatic eviction.
+-pub(super) const IMAGE_POOL_TTL: Duration = Duration::from_secs(30);
++pub(super) const IMAGE_POOL_TTL: Duration = Duration::from_secs(45);
+ 
+-/// Maximum total backing bytes held across all pooled images on one device (88 MiB).
+-pub(super) const MAX_POOL_BYTES: u64 = 88 << 20;
++/// Maximum total backing bytes held across all pooled images on one device (104 MiB).
++pub(super) const MAX_POOL_BYTES: u64 = 104 << 20;
+ 
+ /// Maximum number of pooled `VkImage` entries kept on one device.
+-pub(super) const MAX_POOL_IMAGES: usize = 256;
++pub(super) const MAX_POOL_IMAGES: usize = 320;
+ 
+ /// Size threshold separating small UI/glyph textures (`<= 1 MiB`) from large render layers (`> 1 MiB`).
+ pub(super) const SMALL_POOL_ENTRY_MAX_BYTES: u64 = 1 << 20;
+@@ -39,8 +39,8 @@ pub(super) const SMALL_POOL_ENTRY_MAX_BYTES: u64 = 1 << 20;
+ /// Maximum number of small (`<= 1 MiB`) pooled `VkImage` entries kept on one device.
+ pub(super) const MAX_SMALL_IMAGES: usize = 192;
+ 
+-/// Maximum backing byte budget reserved for small (`<= 1 MiB`) pooled `VkImage` entries (40 MiB).
+-pub(super) const MAX_SMALL_BYTES: u64 = 40 << 20;
++/// Maximum backing byte budget reserved for small (`<= 1 MiB`) pooled `VkImage` entries (32 MiB).
++pub(super) const MAX_SMALL_BYTES: u64 = 32 << 20;
+ 
+ /// Maximum backing byte size of a single poolable `VkImage` (48 MiB).
+ pub(super) const MAX_POOL_ENTRY_BYTES: u64 = 48 << 20;
+@@ -51,7 +51,7 @@ pub(super) const MAX_HOT_EXPIRED_PER_OP: usize = 8;
+ 
+ /// Maximum number of non-expired LRU entries evicted during a single hot `give_back` call so
+ /// `vkDestroyImage` stays `O(1)` per frame transition.
+-pub(super) const MAX_HOT_BUDGET_EVICTS_PER_OP: usize = 8;
++pub(super) const MAX_HOT_BUDGET_EVICTS_PER_OP: usize = 16;
+ 
+ /// 12-field lookup key covering every `VkImageCreateInfo` parameter, view format list, queue
+ /// sharing mode, and [`MemoryClass`] compatibility property of a runtime-owned `VkImage`.
+@@ -149,7 +149,7 @@ impl ImagePoolInner {
+         expired: &mut Vec<PooledImage>,
+         limit: usize,
+     ) {
+-        // Bounded by MAX_POOL_IMAGES (256); reclaim expired large entries first to release memory
++        // Bounded by MAX_POOL_IMAGES (320); reclaim expired large entries first to release memory
+         // faster while honoring MAX_HOT_EXPIRED_PER_OP on hot operations.
+         let mut remaining = limit;
+         Self::evict_expired_from_queue(
+@@ -223,7 +223,7 @@ impl ImagePoolInner {
+                 && (self.small.len() >= MAX_SMALL_IMAGES
+                     || self.small_bytes.saturating_add(size) > MAX_SMALL_BYTES);
+             let popped = if small_cap_hit {
+-                // Small zone's own quota (192 / 40 MiB) can only be relieved by evicting small.
++                // Small zone's own quota (192 / 32 MiB) can only be relieved by evicting small.
+                 self.pop_small_oldest()
+             } else if self.total_bytes().saturating_add(size) > MAX_POOL_BYTES {
+                 // Total byte cap hit: evict large entries first to reclaim multi-MiB blocks
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index d3f364b..afb0cf0 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -349,8 +349,8 @@ impl<T> Pool<T> {
+     }
+ 
+     /// Maximum empty non-dedicated pooled blocks retained per pool before freeing excess
+-    /// blocks (`32 MiB` hysteresis at `BLOCK_BYTES = 32 MiB`; drained 100% on memory pressure).
+-    const MAX_EMPTY_POOLED_BLOCKS: usize = 1;
++    /// blocks (`64 MiB` hysteresis at `BLOCK_BYTES = 32 MiB`; drained 100% on memory pressure).
++    const MAX_EMPTY_POOLED_BLOCKS: usize = 2;
+ 
+     /// Return `[offset, offset + size)` of block `index`. The block's payload when the block
+     /// must now be freed: a dedicated block, or a pooled block that emptied while
+diff --git a/crates/metal2vulkan-runtime/src/tests/image_pool.rs b/crates/metal2vulkan-runtime/src/tests/image_pool.rs
+index 6053d62..b27c736 100644
+--- a/crates/metal2vulkan-runtime/src/tests/image_pool.rs
++++ b/crates/metal2vulkan-runtime/src/tests/image_pool.rs
+@@ -333,7 +333,7 @@ fn ttl_pool_eviction() {
+     let key = base_key();
+ 
+     // Entry 201 is a dedicated allocation (> 32 MiB) so Memory::free immediately triggers vkFreeMemory.
+-    // Pair with a 16 MiB entry 202 so both remain under MAX_POOL_BYTES (88 MiB).
++    // Pair with a 16 MiB entry 202 so both remain under MAX_POOL_BYTES (104 MiB).
+     assert!(pool
+         .give_back_at(make_entry(&harness, key.clone(), 201, 40 << 20, t0), t0)
+         .is_empty());
+@@ -380,12 +380,12 @@ fn budget_bytes_and_count_cap_lru_eviction() {
+     assert_eq!(harness.image_destroy_count(), 1);
+ 
+     // 2. Small count cap (MAX_SMALL_IMAGES = 192): inserting MAX_SMALL_IMAGES + 7 small entries evicts oldest 7.
+-    assert_eq!(MAX_POOL_BYTES, 88 << 20);
+-    assert_eq!(MAX_POOL_IMAGES, 256);
++    assert_eq!(MAX_POOL_BYTES, 104 << 20);
++    assert_eq!(MAX_POOL_IMAGES, 320);
+     assert_eq!(MAX_SMALL_IMAGES, 192);
+-    assert_eq!(MAX_SMALL_BYTES, 40 << 20);
++    assert_eq!(MAX_SMALL_BYTES, 32 << 20);
+     assert_eq!(SMALL_POOL_ENTRY_MAX_BYTES, 1 << 20);
+-    assert_eq!(MAX_HOT_BUDGET_EVICTS_PER_OP, 8);
++    assert_eq!(MAX_HOT_BUDGET_EVICTS_PER_OP, 16);
+     for i in 0..(MAX_SMALL_IMAGES + 7) {
+         let now = t0 + Duration::from_millis(i as u64);
+         let evicted = pool.give_back_at(make_entry(&harness, key.clone(), 1000 + i as u64, 4096, now), now);
+@@ -404,10 +404,10 @@ fn budget_bytes_and_count_cap_lru_eviction() {
+     assert_eq!(popped.first().copied(), Some(1000 + MAX_SMALL_IMAGES as u64 + 6));
+     assert_eq!(popped.last().copied(), Some(1007));
+ 
+-    // 3. Bytes cap (MAX_POOL_BYTES = 88 MiB): inserting 4 x 25 MiB (= 100 MiB) evicts oldest first.
++    // 3. Bytes cap (MAX_POOL_BYTES = 104 MiB): inserting 5 x 25 MiB (= 125 MiB) evicts oldest first.
+     let ops_before = harness.image_destroy_count();
+     let big = 25 << 20;
+-    for j in 0..4u64 {
++    for j in 0..5u64 {
+         let now = t0 + Duration::from_secs(2) + Duration::from_millis(j);
+         let evicted = pool.give_back_at(make_entry(&harness, key.clone(), 2000 + j, big, now), now);
+         destroy_entries(&harness.vk, &harness.memory, evicted);
+@@ -415,7 +415,7 @@ fn budget_bytes_and_count_cap_lru_eviction() {
+         assert!(count <= MAX_POOL_IMAGES);
+         assert!(bytes <= MAX_POOL_BYTES);
+     }
+-    assert_eq!(pool.stats(), (3, 75 << 20));
++    assert_eq!(pool.stats(), (4, 100 << 20));
+     assert_eq!(harness.image_destroy_count(), ops_before + 1);
+     let ops = harness.ops();
+     assert!(ops.contains(&MockOp::Image(2000)));
+@@ -639,8 +639,8 @@ fn burst_10app_retention_survives_idle_gap_and_shape_diversity() {
+     let t0 = Instant::now();
+     let base = base_key();
+ 
+-    // Simulate 110 distinct UI/App layer shapes across both zones: 80 small (400 KiB = 31.25 MiB <= 40 MiB)
+-    // plus 30 large (1.4 MiB = 42 MiB), totaling 73.25 MiB (< 88 MiB / 256 cap).
++    // Simulate 110 distinct UI/App layer shapes across both zones: 80 small (400 KiB = 31.25 MiB <= 32 MiB)
++    // plus 30 large (1.4 MiB = 42 MiB), totaling 73.25 MiB (< 104 MiB / 320 cap).
+     let mut keys = Vec::new();
+     let mut expected_bytes = 0u64;
+     for i in 0..110u32 {
+@@ -672,29 +672,28 @@ fn burst_10app_retention_survives_idle_gap_and_shape_diversity() {
+ }
+ 
+ #[test]
+-fn small_zone_full_192_40mib_allows_11_5mib_large_with_zero_declines() {
++fn small_zone_full_192_32mib_allows_11_5mib_large_with_zero_declines() {
+     let harness = MockHarness::new();
+     let pool = ImagePool::default();
+     let t0 = Instant::now();
+     let base = base_key();
+ 
+-    // Fill small zone to exact MAX_SMALL_IMAGES (192) and MAX_SMALL_BYTES (40 MiB):
+-    // 192 * (40 MiB / 192) = 192 * 218,453 B + remainder -> use 128 * 256 KiB + 64 * 128 KiB = 40 MiB!
+-    // Wait: 128 * 256 KiB = 32 MiB, 64 * 128 KiB = 8 MiB => total 192 entries, exact 40 MiB.
++    // Fill small zone to exact MAX_SMALL_IMAGES (192) and MAX_SMALL_BYTES (32 MiB):
++    // 128 * 192 KiB (= 24 MiB) + 64 * 128 KiB (= 8 MiB) => total 192 entries, exact 32 MiB.
+     for i in 0..192u32 {
+-        let size = if i < 128 { 256 * 1024 } else { 128 * 1024 };
++        let size = if i < 128 { 192 * 1024 } else { 128 * 1024 };
+         let k = ImagePoolKey {
+             extent: [64 + (i % 32) * 8, 64 + (i / 32) * 8, 1],
+             ..base.clone()
+         };
+         let now = t0 + Duration::from_millis(i as u64);
+         let evicted = pool.give_back_at(make_entry(&harness, k, 9000 + i as u64, size, now), now);
+-        assert!(evicted.is_empty(), "small entry {i} must fit within 192 / 40 MiB");
++        assert!(evicted.is_empty(), "small entry {i} must fit within 192 / 32 MiB");
+     }
+-    assert_eq!(pool.partition_stats(), (192, 40 << 20, 0, 0));
++    assert_eq!(pool.partition_stats(), (192, 32 << 20, 0, 0));
+ 
+     // Return an 11.5 MiB large layer (1125x2500 BGRA ~ 11,796,480 B). Even though small zone is completely
+-    // full (192 slots / 40 MiB), the large zone has 48 MiB / 64 slots reserved: 0 evictions, 0 declines.
++    // full (192 slots / 32 MiB), the large zone has 72 MiB / 128 slots reserved: 0 evictions, 0 declines.
+     let large_size = 11_796_480u64;
+     let large_key = ImagePoolKey {
+         extent: [1125, 2500, 1],
+@@ -703,7 +702,7 @@ fn small_zone_full_192_40mib_allows_11_5mib_large_with_zero_declines() {
+     let t1 = t0 + Duration::from_secs(1);
+     let evicted = pool.give_back_at(make_entry(&harness, large_key.clone(), 19_001, large_size, t1), t1);
+     assert!(evicted.is_empty(), "large entry must enter reserved zone without evicting small entries or declining");
+-    assert_eq!(pool.partition_stats(), (192, 40 << 20, 1, large_size));
++    assert_eq!(pool.partition_stats(), (192, 32 << 20, 1, large_size));
+     assert_eq!(pool.telemetry_stats().declines, 0);
+ 
+     let (hit, exp) = pool.take_at(&large_key, t1 + Duration::from_millis(50));
+@@ -712,15 +711,15 @@ fn small_zone_full_192_40mib_allows_11_5mib_large_with_zero_declines() {
+ }
+ 
+ #[test]
+-fn split_partitions_enforce_bounded_8_evicts_and_isolated_quotas() {
++fn split_partitions_enforce_bounded_16_evicts_and_isolated_quotas() {
+     let harness = MockHarness::new();
+     let pool = ImagePool::default();
+     let t0 = Instant::now();
+     let base = base_key();
+ 
+-    // Seed large zone with 4 x 11 MiB (= 44 MiB) and small zone with 80 x 512 KiB (= 40 MiB).
++    // Seed large zone with 6 x 11 MiB (= 66 MiB) and small zone with 64 x 512 KiB (= 32 MiB).
+     let large_sz = 11 << 20;
+-    for j in 0..4u64 {
++    for j in 0..6u64 {
+         let now = t0 + Duration::from_millis(j);
+         let k = ImagePoolKey {
+             extent: [1200 + j as u32 * 16, 2500, 1],
+@@ -730,7 +729,7 @@ fn split_partitions_enforce_bounded_8_evicts_and_isolated_quotas() {
+         assert!(ev.is_empty());
+     }
+     let small_sz = 512 * 1024;
+-    for i in 0..80u64 {
++    for i in 0..64u64 {
+         let now = t0 + Duration::from_millis(100 + i);
+         let k = ImagePoolKey {
+             extent: [128 + (i as u32 % 16) * 8, 128 + (i as u32 / 16) * 8, 1],
+@@ -739,8 +738,8 @@ fn split_partitions_enforce_bounded_8_evicts_and_isolated_quotas() {
+         let ev = pool.give_back_at(make_entry(&harness, k, 21_000 + i, small_sz, now), now);
+         assert!(ev.is_empty());
+     }
+-    assert_eq!(pool.partition_stats(), (80, 40 << 20, 4, 44 << 20));
+-    assert_eq!(pool.stats(), (84, 84 << 20));
++    assert_eq!(pool.partition_stats(), (64, 32 << 20, 6, 66 << 20));
++    assert_eq!(pool.stats(), (70, 98 << 20));
+ 
+     // Small overflow: adding a 1 MiB entry evicts only from small (2 x 512 KiB), never touching large.
+     let small_k = ImagePoolKey { extent: [320, 320, 1], ..base.clone() };
+@@ -749,17 +748,17 @@ fn split_partitions_enforce_bounded_8_evicts_and_isolated_quotas() {
+     assert_eq!(ev_s.len(), 2);
+     assert!(ev_s.iter().all(|e| e.raw.as_raw() >= 21_000 && e.raw.as_raw() < 21_002));
+     destroy_entries(&harness.vk, &harness.memory, ev_s);
+-    assert_eq!(pool.partition_stats(), (79, 40 << 20, 4, 44 << 20));
++    assert_eq!(pool.partition_stats(), (63, 32 << 20, 6, 66 << 20));
+ 
+-    // Large overflow: adding an 11 MiB entry pushes total 84 + 11 = 95 MiB > 88 MiB.
+-    // Must evict only oldest large entry (20_000), leaving all 79 small entries intact.
++    // Large overflow: adding an 11 MiB entry pushes total 98 + 11 = 109 MiB > 104 MiB.
++    // Must evict only oldest large entry (20_000), leaving all 63 small entries intact.
+     let large_k = ImagePoolKey { extent: [1400, 2600, 1], ..base.clone() };
+     let t_l = t0 + Duration::from_secs(2);
+     let ev_l = pool.give_back_at(make_entry(&harness, large_k, 23_001, large_sz, t_l), t_l);
+     assert_eq!(ev_l.len(), 1);
+     assert_eq!(ev_l[0].raw.as_raw(), 20_000);
+     destroy_entries(&harness.vk, &harness.memory, ev_l);
+-    assert_eq!(pool.partition_stats(), (79, 40 << 20, 4, 44 << 20));
++    assert_eq!(pool.partition_stats(), (63, 32 << 20, 6, 66 << 20));
+ 
+     let (tot_cnt, tot_bytes) = pool.stats();
+     assert!(tot_cnt <= MAX_POOL_IMAGES);
+@@ -774,22 +773,22 @@ fn extreme_overload_increments_declines_in_both_partitions() {
+     let t0 = Instant::now();
+     let base = base_key();
+ 
+-    // 1. Small zone fragmentation overload: 10 tiny 4 KiB entries at the front, followed by
+-    //    40 large-ish small entries (1023 KiB each = 40,920 KiB -> total 40,960 KiB = exact 40 MiB).
+-    for i in 0..10u64 {
++    // 1. Small zone fragmentation overload: 24 tiny 4 KiB entries at the front, followed by
++    //    32 large-ish small entries (1021 KiB each = 32,672 KiB -> total 32,768 KiB = exact 32 MiB).
++    for i in 0..24u64 {
+         let now = t0 + Duration::from_millis(i);
+         let k = ImagePoolKey { extent: [16 + i as u32, 16, 1], ..base.clone() };
+         assert!(pool.give_back_at(make_entry(&harness, k, 30_000 + i, 4096, now), now).is_empty());
+     }
+-    for i in 0..40u64 {
+-        let now = t0 + Duration::from_millis(20 + i);
++    for i in 0..32u64 {
++        let now = t0 + Duration::from_millis(30 + i);
+         let k = ImagePoolKey { extent: [512 + i as u32, 512, 1], ..base.clone() };
+-        assert!(pool.give_back_at(make_entry(&harness, k, 31_000 + i, 1023 * 1024, now), now).is_empty());
++        assert!(pool.give_back_at(make_entry(&harness, k, 31_000 + i, 1021 * 1024, now), now).is_empty());
+     }
+-    assert_eq!(pool.partition_stats(), (50, 40 << 20, 0, 0));
++    assert_eq!(pool.partition_stats(), (56, 32 << 20, 0, 0));
+ 
+-    // Returning a 1 MiB small entry evicts at most 8 x 4 KiB (32 KiB) from small front;
+-    // remaining 40 MiB - 32 KiB + 1 MiB > 40 MiB -> must decline & increment declines to 1.
++    // Returning a 1 MiB small entry evicts at most 16 x 4 KiB (64 KiB) from small front;
++    // remaining 32 MiB - 64 KiB + 1 MiB > 32 MiB -> must decline & increment declines to 1.
+     let small_over = ImagePoolKey { extent: [1024, 256, 1], ..base.clone() };
+     let ev1 = pool.give_back_at(make_entry(&harness, small_over, 32_001, 1 << 20, t0 + Duration::from_secs(1)), t0 + Duration::from_secs(1));
+     assert_eq!(ev1.len(), MAX_HOT_BUDGET_EVICTS_PER_OP + 1);
+@@ -797,16 +796,16 @@ fn extreme_overload_increments_declines_in_both_partitions() {
+     destroy_entries(&harness.vk, &harness.memory, ev1);
+     assert_eq!(pool.telemetry_stats().declines, 1);
+ 
+-    // 2. Large zone bounded overload: fill large zone with 24 x 2 MiB (= 48 MiB; total = 40 - 32K + 48 < 88M -> fits).
+-    //    Evicting 8 x 2 MiB only frees 16 MiB (remaining 32 MiB large + ~40 MiB small = 72 MiB), so a 20 MiB entry
+-    //    would push total to ~92 MiB > 88 MiB -> must cap at 8 large evicts, decline the 20 MiB entry, declines == 2.
+-    for j in 0..24u64 {
++    // 2. Large zone bounded overload: fill large zone with 36 x 2 MiB (= 72 MiB; total = 32 - 64K + 72 < 104M -> fits).
++    //    Evicting 16 x 2 MiB frees 32 MiB (remaining 40 MiB large + ~32 MiB small = 72 MiB), so a 40 MiB entry
++    //    would push total to ~112 MiB > 104 MiB -> must cap at 16 large evicts, decline the 40 MiB entry, declines == 2.
++    for j in 0..36u64 {
+         let now = t0 + Duration::from_secs(2) + Duration::from_millis(j);
+         let k = ImagePoolKey { extent: [1500 + j as u32 * 8, 1024, 1], ..base.clone() };
+         assert!(pool.give_back_at(make_entry(&harness, k, 33_000 + j, 2 << 20, now), now).is_empty());
+     }
+-    let big_over = ImagePoolKey { extent: [4096, 1280, 1], ..base.clone() };
+-    let ev2 = pool.give_back_at(make_entry(&harness, big_over, 34_001, 20 << 20, t0 + Duration::from_secs(3)), t0 + Duration::from_secs(3));
++    let big_over = ImagePoolKey { extent: [4096, 2560, 1], ..base.clone() };
++    let ev2 = pool.give_back_at(make_entry(&harness, big_over, 34_001, 40 << 20, t0 + Duration::from_secs(3)), t0 + Duration::from_secs(3));
+     assert_eq!(ev2.len(), MAX_HOT_BUDGET_EVICTS_PER_OP + 1);
+     for (idx, item) in ev2[..MAX_HOT_BUDGET_EVICTS_PER_OP].iter().enumerate() {
+         assert_eq!(item.raw.as_raw(), 33_000 + idx as u64);
+@@ -820,7 +819,7 @@ fn extreme_overload_increments_declines_in_both_partitions() {
+     assert!(st.bytes <= MAX_POOL_BYTES);
+     let (sc, sb, lc, lb) = pool.partition_stats();
+     assert!(sc <= MAX_SMALL_IMAGES && sb <= MAX_SMALL_BYTES);
+-    assert_eq!((sc, lc), (42, 16));
++    assert_eq!((sc, lc), (40, 20));
+     assert_eq!(sb + lb, st.bytes);
+ }
+ 
+@@ -831,9 +830,9 @@ fn cross_zone_eviction_prevents_decline_when_large_fills_total_budget() {
+     let t0 = Instant::now();
+     let base = base_key();
+ 
+-    // 1. Fill total pool to exact MAX_POOL_BYTES (88 MiB) exclusively in the large zone (44 x 2 MiB),
++    // 1. Fill total pool to exact MAX_POOL_BYTES (104 MiB) exclusively in the large zone (52 x 2 MiB),
+     //    leaving small zone completely empty.
+-    for j in 0..44u64 {
++    for j in 0..52u64 {
+         let now = t0 + Duration::from_millis(j);
+         let k = ImagePoolKey {
+             extent: [1024 + j as u32 * 8, 1024, 1],
+@@ -843,7 +842,7 @@ fn cross_zone_eviction_prevents_decline_when_large_fills_total_budget() {
+             .give_back_at(make_entry(&harness, k, 40_000 + j, 2 << 20, now), now)
+             .is_empty());
+     }
+-    assert_eq!(pool.partition_stats(), (0, 0, 44, 88 << 20));
++    assert_eq!(pool.partition_stats(), (0, 0, 52, 104 << 20));
+ 
+     // Returning a 1 MiB small entry must evict oldest large entry (40_000) across zones instead
+     // of hitting empty small queue and declining.
+@@ -859,12 +858,11 @@ fn cross_zone_eviction_prevents_decline_when_large_fills_total_budget() {
+     assert_eq!(ev1.len(), 1);
+     assert_eq!(ev1[0].raw.as_raw(), 40_000);
+     destroy_entries(&harness.vk, &harness.memory, ev1);
+-    assert_eq!(pool.partition_stats(), (1, 1 << 20, 43, 86 << 20));
++    assert_eq!(pool.partition_stats(), (1, 1 << 20, 51, 102 << 20));
+     assert_eq!(pool.telemetry_stats().declines, 0);
+ 
+-    // 2. Small zone holds 4 x 4 KiB (16 KiB, << MAX_SMALL_BYTES) while large holds 87 MiB - 16 KiB
+-    //    (actually fill small with 4 x 4 KiB and large with 43 x 2 MiB + 1_032_192? No: large > 1 MiB,
+-    //    so use 42 x 2 MiB + 1 x (4 MiB - 16 KiB) = 88 MiB - 16 KiB).
++    // 2. Small zone holds 4 x 4 KiB (16 KiB, << MAX_SMALL_BYTES) while large holds 104 MiB - 16 KiB
++    //    (50 x 2 MiB + 1 x (4 MiB - 16 KiB) = 104 MiB - 16 KiB).
+     let pool2 = ImagePool::default();
+     for i in 0..4u64 {
+         let now = t0 + Duration::from_millis(i);
+@@ -876,7 +874,7 @@ fn cross_zone_eviction_prevents_decline_when_large_fills_total_budget() {
+             .give_back_at(make_entry(&harness, k, 42_000 + i, 4096, now), now)
+             .is_empty());
+     }
+-    for j in 0..42u64 {
++    for j in 0..50u64 {
+         let now = t0 + Duration::from_millis(10 + j);
+         let k = ImagePoolKey {
+             extent: [1100 + j as u32 * 8, 1024, 1],
+@@ -897,7 +895,7 @@ fn cross_zone_eviction_prevents_decline_when_large_fills_total_budget() {
+             t0 + Duration::from_millis(60)
+         )
+         .is_empty());
+-    assert_eq!(pool2.stats(), (47, 88 << 20));
++    assert_eq!(pool2.stats(), (55, 104 << 20));
+ 
+     // Inserting a 1 MiB small entry cannot fit by draining the 16 KiB in small; cross-zone eviction
+     // pops 1 large entry (43_000, 2 MiB) and accepts the small entry with zero declines.
+@@ -905,6 +903,53 @@ fn cross_zone_eviction_prevents_decline_when_large_fills_total_budget() {
+     assert_eq!(ev2.len(), 1);
+     assert_eq!(ev2[0].raw.as_raw(), 43_000);
+     destroy_entries(&harness.vk, &harness.memory, ev2);
+-    assert_eq!(pool2.partition_stats(), (5, (1 << 20) + 16_384, 42, (86 << 20) - 16_384));
++    assert_eq!(pool2.partition_stats(), (5, (1 << 20) + 16_384, 50, (102 << 20) - 16_384));
+     assert_eq!(pool2.telemetry_stats().declines, 0);
+ }
++
++#[test]
++fn switcher_poster_mixed_burst_zero_declines() {
++    let harness = MockHarness::new();
++    let pool = ImagePool::default();
++    let t0 = Instant::now();
++    let base = base_key();
++
++    // Seed small UI/glyph working set (120 x 200 KiB = 24 MiB) + 50 x 1.2 MiB intermediate blurs (= 60 MiB)
++    // totaling 84 MiB (where 0042's 88 MiB / 8-evict budget declined 11 MiB switcher layers).
++    for i in 0..120u32 {
++        let now = t0 + Duration::from_millis(i as u64);
++        let k = ImagePoolKey { extent: [100 + (i % 24) * 4, 100 + (i / 24) * 4, 1], ..base.clone() };
++        assert!(pool.give_back_at(make_entry(&harness, k, 50_000 + i as u64, 200 * 1024, now), now).is_empty());
++    }
++    for j in 0..50u32 {
++        let now = t0 + Duration::from_millis(200 + j as u64);
++        let k = ImagePoolKey { extent: [600 + j * 8, 512, 1], ..base.clone() };
++        assert!(pool.give_back_at(make_entry(&harness, k, 51_000 + j as u64, 1200 * 1024, now), now).is_empty());
++    }
++
++    // Cycle 6 x 11 MiB (1125x2500) + 4 x 5.3 MiB (787x1750) switcher cards across 40 returns.
++    let mut id = 52_000u64;
++    for r in 0..40u32 {
++        let now = t0 + Duration::from_secs(1) + Duration::from_millis(r as u64 * 16);
++        let is_full = r % 2 == 0;
++        let sz = if is_full { 11 << 20 } else { 5_557_452 };
++        let k = ImagePoolKey {
++            extent: if is_full { [1125 + (r % 6) * 2, 2500, 1] } else { [787 + (r % 4) * 2, 1750, 1] },
++            ..base.clone()
++        };
++        let (hit, exp) = pool.take_at(&k, now);
++        destroy_entries(&harness.vk, &harness.memory, exp);
++        let entry = hit.unwrap_or_else(|| {
++            id += 1;
++            make_entry(&harness, k, id, sz, now)
++        });
++        let ev = pool.give_back_at(entry, now);
++        destroy_entries(&harness.vk, &harness.memory, ev);
++    }
++
++    let st = pool.telemetry_stats();
++    assert_eq!(st.declines, 0, "0043 must absorb 11 MiB switcher bursts with zero declines");
++    assert!(st.hits >= 30, "expected >=30 switcher hits after warmup, got {}", st.hits);
++    assert!(st.entries <= MAX_POOL_IMAGES);
++    assert!(st.bytes <= MAX_POOL_BYTES);
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
+index ac2c1b2..20466cb 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memory.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memory.rs
+@@ -235,7 +235,7 @@ fn host_transfer_images_prefer_host_cached_memory() {
+ }
+ 
+ #[test]
+-fn pooled_blocks_place_until_full_and_one_empty_block_is_kept() {
++fn pooled_blocks_place_until_full_and_two_empty_blocks_are_kept() {
+     let mut pool: Pool<&str> = Pool::default();
+     assert_eq!(pool.place(16, 16), None, "no block yet");
+     let first = pool.add(256, false, "first", 100);
+@@ -243,23 +243,25 @@ fn pooled_blocks_place_until_full_and_one_empty_block_is_kept() {
+     assert_eq!(pool.place(100, 64), None, "full");
+     let second = pool.add(256, false, "second", 200);
+     assert_ne!(first, second);
+-    assert_eq!(pool.blocks(), 2);
+-    // Emptying the first block keeps it (up to MAX_EMPTY_POOLED_BLOCKS = 1).
++    let third = pool.add(256, false, "third", 200);
++    assert_eq!(pool.blocks(), 3);
++    // Emptying the first and second blocks keeps both (up to MAX_EMPTY_POOLED_BLOCKS = 2).
+     assert_eq!(pool.release(first, 0, 100), None);
+     assert_eq!(pool.release(first, 128, 100), None);
++    assert_eq!(pool.release(second, 0, 200), None);
++    assert_eq!(pool.blocks(), 3);
++    // Emptying the third while two empty pooled blocks are kept frees the third.
++    assert_eq!(pool.release(third, 0, 200), Some("third"));
+     assert_eq!(pool.blocks(), 2);
+-    // Emptying the second while one empty pooled block is kept frees the second.
+-    assert_eq!(pool.release(second, 0, 200), Some("second"));
+-    assert_eq!(pool.blocks(), 1);
+     // A kept empty block serves the next request; the freed slot is reused.
+     assert!(pool.place(256, 1).is_some());
+-    let third = pool.add(256, false, "third", 1);
+-    assert_eq!(third, second, "the freed slot is reused");
+-    // Emptying third keeps it (first is occupied), and drain_empty reclaims it.
+-    assert_eq!(pool.release(third, 0, 1), None);
++    let fourth = pool.add(256, false, "fourth", 1);
++    assert_eq!(fourth, third, "the freed slot is reused");
++    // Explicit drain_empty still reclaims every remaining empty pooled block.
+     assert_eq!(pool.drain_empty().len(), 1);
+-    let drained: Vec<&str> = pool.drain().collect();
+-    assert_eq!(drained, vec!["first"]);
++    let mut drained: Vec<&str> = pool.drain().collect();
++    drained.sort_unstable();
++    assert_eq!(drained.len(), 2);
+     assert_eq!(pool.blocks(), 0);
+ }
+ 
