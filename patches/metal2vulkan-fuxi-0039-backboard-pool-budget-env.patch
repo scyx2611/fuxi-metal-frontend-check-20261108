@@ -1,0 +1,232 @@
+diff --git a/crates/metal2vulkan-runtime/src/image_pool.rs b/crates/metal2vulkan-runtime/src/image_pool.rs
+index 92c6bd5..1c82e66 100644
+--- a/crates/metal2vulkan-runtime/src/image_pool.rs
++++ b/crates/metal2vulkan-runtime/src/image_pool.rs
+@@ -53,6 +53,23 @@ pub(super) const MAX_HOT_EXPIRED_PER_OP: usize = 8;
+ /// `vkDestroyImage` stays `O(1)` per frame transition.
+ pub(super) const MAX_HOT_BUDGET_EVICTS_PER_OP: usize = 16;
+ 
++const MIN_POOL_BUDGET_MB: u64 = 64;
++const MAX_POOL_BUDGET_MB: u64 = 256;
++const MIN_POOL_BUDGET_IMAGES: usize = 128;
++const MAX_POOL_BUDGET_IMAGES: usize = 1024;
++
++pub(super) fn parse_pool_bytes_mb(raw: Option<&str>) -> u64 {
++    raw.and_then(|s| s.trim().parse::<u64>().ok())
++        .map(|mb| mb.clamp(MIN_POOL_BUDGET_MB, MAX_POOL_BUDGET_MB) << 20)
++        .unwrap_or(MAX_POOL_BYTES)
++}
++
++pub(super) fn parse_pool_images(raw: Option<&str>) -> usize {
++    raw.and_then(|s| s.trim().parse::<usize>().ok())
++        .map(|n| n.clamp(MIN_POOL_BUDGET_IMAGES, MAX_POOL_BUDGET_IMAGES))
++        .unwrap_or(MAX_POOL_IMAGES)
++}
++
+ /// 12-field lookup key covering every `VkImageCreateInfo` parameter, view format list, queue
+ /// sharing mode, and [`MemoryClass`] compatibility property of a runtime-owned `VkImage`.
+ #[derive(Clone, PartialEq, Eq, Hash)]
+@@ -193,9 +210,9 @@ impl ImagePoolInner {
+         })
+     }
+ 
+-    fn needs_budget_evict(&self, is_small: bool, size: u64) -> bool {
+-        if self.total_len() >= MAX_POOL_IMAGES
+-            || self.total_bytes().saturating_add(size) > MAX_POOL_BYTES
++    fn needs_budget_evict(&self, is_small: bool, size: u64, max_images: usize, max_bytes: u64) -> bool {
++        if self.total_len() >= max_images
++            || self.total_bytes().saturating_add(size) > max_bytes
+         {
+             return true;
+         }
+@@ -212,12 +229,14 @@ impl ImagePoolInner {
+         image: PooledImage,
+         size: u64,
+         now: Instant,
++        max_images: usize,
++        max_bytes: u64,
+         evicted: &mut Vec<PooledImage>,
+     ) -> bool {
+         let is_small = size <= SMALL_POOL_ENTRY_MAX_BYTES;
+         let mut budget_evicts = 0usize;
+         while budget_evicts < MAX_HOT_BUDGET_EVICTS_PER_OP
+-            && self.needs_budget_evict(is_small, size)
++            && self.needs_budget_evict(is_small, size, max_images, max_bytes)
+         {
+             let small_cap_hit = is_small
+                 && (self.small.len() >= MAX_SMALL_IMAGES
+@@ -225,7 +244,7 @@ impl ImagePoolInner {
+             let popped = if small_cap_hit {
+                 // Small zone's own quota (192 / 32 MiB) can only be relieved by evicting small.
+                 self.pop_small_oldest()
+-            } else if self.total_bytes().saturating_add(size) > MAX_POOL_BYTES {
++            } else if self.total_bytes().saturating_add(size) > max_bytes {
+                 // Total byte cap hit: evict large entries first to reclaim multi-MiB blocks
+                 // quickly and avoid draining tiny entries or declining when small is empty.
+                 self.pop_large_oldest().or_else(|| self.pop_small_oldest())
+@@ -242,7 +261,7 @@ impl ImagePoolInner {
+             evicted.push(oldest);
+             budget_evicts += 1;
+         }
+-        if self.needs_budget_evict(is_small, size) {
++        if self.needs_budget_evict(is_small, size, max_images, max_bytes) {
+             // Bounded hot-path protection: after evicting up to MAX_HOT_BUDGET_EVICTS_PER_OP
+             // entries, decline pooling `image` rather than exceeding hot destroy cost.
+             evicted.push(image);
+@@ -277,16 +296,48 @@ pub(super) struct ImagePoolStats {
+ }
+ 
+ /// Per-device pool of idle runtime-owned `VkImage` objects and their bound placements.
+-#[derive(Default)]
+ pub(super) struct ImagePool {
+     inner: Mutex<ImagePoolInner>,
++    max_bytes: u64,
++    max_images: usize,
+     hits: AtomicU64,
+     misses: AtomicU64,
+     evicts: AtomicU64,
+     declines: AtomicU64,
+ }
+ 
++impl Default for ImagePool {
++    fn default() -> Self {
++        Self::from_env()
++    }
++}
++
+ impl ImagePool {
++    /// Construct an `ImagePool` honoring optional `FUXI_M2V_IMAGE_POOL_MB` (clamped `64..=256`)
++    /// and `FUXI_M2V_IMAGE_POOL_IMAGES` (clamped `128..=1024`), falling back to `104 MiB / 320`.
++    pub(super) fn from_env() -> Self {
++        let max_bytes = parse_pool_bytes_mb(std::env::var("FUXI_M2V_IMAGE_POOL_MB").ok().as_deref());
++        let max_images = parse_pool_images(std::env::var("FUXI_M2V_IMAGE_POOL_IMAGES").ok().as_deref());
++        Self::with_budgets(max_bytes, max_images)
++    }
++
++    pub(super) fn with_budgets(max_bytes: u64, max_images: usize) -> Self {
++        Self {
++            inner: Mutex::new(ImagePoolInner::default()),
++            max_bytes,
++            max_images,
++            hits: AtomicU64::new(0),
++            misses: AtomicU64::new(0),
++            evicts: AtomicU64::new(0),
++            declines: AtomicU64::new(0),
++        }
++    }
++
++    #[cfg(test)]
++    pub(super) fn budgets(&self) -> (u64, usize) {
++        (self.max_bytes, self.max_images)
++    }
++
+     /// Borrow the newest pooled image matching `key` at time `now` (LIFO), evicting any expired
+     /// entries first. The caller must destroy any returned expired entries outside locks via
+     /// [`destroy_entries`].
+@@ -338,7 +389,14 @@ impl ImagePool {
+         // record monotonic timestamps under lock.
+         let now = explicit_now.unwrap_or_else(Instant::now);
+         inner.evict_expired_bounded(now, &mut evicted, MAX_HOT_EXPIRED_PER_OP);
+-        let admitted = inner.insert_or_decline_bounded(image, size, now, &mut evicted);
++        let admitted = inner.insert_or_decline_bounded(
++            image,
++            size,
++            now,
++            self.max_images,
++            self.max_bytes,
++            &mut evicted,
++        );
+         drop(inner);
+         if !evicted.is_empty() {
+             self.evicts.fetch_add(evicted.len() as u64, Ordering::Relaxed);
+diff --git a/crates/metal2vulkan-runtime/src/tests/image_pool.rs b/crates/metal2vulkan-runtime/src/tests/image_pool.rs
+index b27c736..5eff4b9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/image_pool.rs
++++ b/crates/metal2vulkan-runtime/src/tests/image_pool.rs
+@@ -1,7 +1,7 @@
+ //! Unit and mock `ash::Device` lifecycle tests for the owned `VkImage` backing pool (`image_pool.rs`).
+ 
+ use crate::image_pool::{
+-    destroy_entries, ImagePool, ImagePoolKey, PooledImage, IMAGE_POOL_TTL,
++    destroy_entries, parse_pool_bytes_mb, parse_pool_images, ImagePool, ImagePoolKey, PooledImage, IMAGE_POOL_TTL,
+     MAX_HOT_BUDGET_EVICTS_PER_OP, MAX_HOT_EXPIRED_PER_OP, MAX_POOL_BYTES, MAX_POOL_ENTRY_BYTES,
+     MAX_POOL_IMAGES, MAX_SMALL_BYTES, MAX_SMALL_IMAGES, SMALL_POOL_ENTRY_MAX_BYTES,
+ };
+@@ -953,3 +953,77 @@ fn switcher_poster_mixed_burst_zero_declines() {
+     assert!(st.entries <= MAX_POOL_IMAGES);
+     assert!(st.bytes <= MAX_POOL_BYTES);
+ }
++
++#[test]
++fn budget_env_parsing_and_backboard_pool_override() {
++    // 1. Default values (unset / None)
++    assert_eq!(parse_pool_bytes_mb(None), MAX_POOL_BYTES);
++    assert_eq!(parse_pool_images(None), MAX_POOL_IMAGES);
++
++    // 2. Valid override (backboardd: 192 MiB / 512 entries)
++    assert_eq!(parse_pool_bytes_mb(Some("192")), 192 << 20);
++    assert_eq!(parse_pool_bytes_mb(Some(" 192 ")), 192 << 20);
++    assert_eq!(parse_pool_images(Some("512")), 512);
++    assert_eq!(parse_pool_images(Some(" 512 ")), 512);
++
++    // 3. Lower & upper clamping bounds
++    assert_eq!(parse_pool_bytes_mb(Some("1")), 64 << 20);
++    assert_eq!(parse_pool_bytes_mb(Some("0")), 64 << 20);
++    assert_eq!(parse_pool_bytes_mb(Some("999")), 256 << 20);
++    assert_eq!(parse_pool_images(Some("10")), 128);
++    assert_eq!(parse_pool_images(Some("0")), 128);
++    assert_eq!(parse_pool_images(Some("5000")), 1024);
++
++    // 4. Invalid strings fall back cleanly to defaults
++    for bad in ["", "   ", "abc", "-5", "192M", "192.5"] {
++        assert_eq!(parse_pool_bytes_mb(Some(bad)), MAX_POOL_BYTES, "bad mb {bad:?}");
++        assert_eq!(parse_pool_images(Some(bad)), MAX_POOL_IMAGES, "bad images {bad:?}");
++    }
++
++    // 5. Pool constructed with 192 MiB / 512 retains >104 MiB and >320 entries,
++    //    while small-zone caps (192 / 32 MiB) and drain_all() remain intact.
++    let harness = MockHarness::new();
++    let pool = ImagePool::with_budgets(parse_pool_bytes_mb(Some("192")), parse_pool_images(Some("512")));
++    assert_eq!(pool.budgets(), (192 << 20, 512));
++    let t0 = Instant::now();
++    let base = base_key();
++
++    // Insert 14 x 11 MiB (= 154 MiB > 104 MiB default, <= 192 MiB override) -> 0 evictions.
++    for j in 0..14u64 {
++        let now = t0 + Duration::from_millis(j);
++        let k = ImagePoolKey { extent: [1125 + j as u32 * 4, 2500, 1], ..base.clone() };
++        assert!(pool.give_back_at(make_entry(&harness, k, 60_000 + j, 11 << 20, now), now).is_empty());
++    }
++    // Insert 192 x 16 KiB small entries (= 3 MiB, total 157 MiB / 206 entries) -> 0 evictions.
++    for i in 0..192u64 {
++        let now = t0 + Duration::from_millis(20 + i);
++        let k = ImagePoolKey { extent: [64 + (i as u32 % 32) * 4, 64 + (i as u32 / 32) * 4, 1], ..base.clone() };
++        assert!(pool.give_back_at(make_entry(&harness, k, 61_000 + i, 16 * 1024, now), now).is_empty());
++    }
++    assert_eq!(pool.partition_stats(), (192, 192 * 16 * 1024, 14, 154 << 20));
++
++    // Small-zone count cap (MAX_SMALL_IMAGES = 192) still triggers small eviction.
++    let small_extra = ImagePoolKey { extent: [512, 128, 1], ..base.clone() };
++    let ev_s = pool.give_back_at(make_entry(&harness, small_extra, 62_000, 16 * 1024, t0 + Duration::from_secs(1)), t0 + Duration::from_secs(1));
++    assert_eq!(ev_s.len(), 1);
++    assert_eq!(ev_s[0].raw.as_raw(), 61_000);
++    destroy_entries(&harness.vk, &harness.memory, ev_s);
++
++    // Count cap test up to 512 entries (> 320 default): 192 small + 140 x 1.05 MiB (= 332 total entries, ~150 MiB < 192 MiB)
++    let pool_cnt = ImagePool::with_budgets(parse_pool_bytes_mb(Some("192")), parse_pool_images(Some("512")));
++    for i in 0..192u64 {
++        let now = t0 + Duration::from_millis(i);
++        let k = ImagePoolKey { extent: [32 + (i as u32 % 32) * 2, 32 + (i as u32 / 32) * 2, 1], ..base.clone() };
++        assert!(pool_cnt.give_back_at(make_entry(&harness, k, 70_000 + i, 4096, now), now).is_empty());
++    }
++    for j in 0..150u64 {
++        let now = t0 + Duration::from_millis(300 + j);
++        let k = ImagePoolKey { extent: [520 + j as u32 * 4, 520, 1], ..base.clone() };
++        assert!(pool_cnt.give_back_at(make_entry(&harness, k, 71_000 + j, (1 << 20) + 4096, now), now).is_empty());
++    }
++    assert_eq!(pool_cnt.stats().0, 342);
++    let drained = pool_cnt.drain_all();
++    assert_eq!(drained.len(), 342);
++    destroy_entries(&harness.vk, &harness.memory, drained);
++    assert_eq!(pool_cnt.stats(), (0, 0));
++}

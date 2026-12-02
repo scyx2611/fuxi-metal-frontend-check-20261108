@@ -1,0 +1,310 @@
+diff --git a/FuxiCommandBufferNoopGuard.h b/FuxiCommandBufferNoopGuard.h
+new file mode 100644
+index 0000000..f963081
+--- /dev/null
++++ b/FuxiCommandBufferNoopGuard.h
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: MIT
++// Pure C++17 guards for NativeBridgeMetalFrontend (nativemetal patch 0041 / 0045):
++// 1. Handle-less noop NBCommandBuffer creation and safe null-handle short-circuits
++//    so RenderBox completion handlers (dispatch_semaphore_signal) always run when
++//    the device is lost or blocked by ForegroundClientGate.
++// 2. Non-fatal optional refusal for unsupported metallib kinds ("LibraryKind(")
++//    when the device itself is healthy, preventing spurious ForegroundClientGate::fault().
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <functional>
++#include <vector>
++
++inline bool fuxiIsOptionalUnsupportedLibraryError(bool deviceLost, const char *err) {
++    if (deviceLost || err == nullptr || err[0] == '\0') {
++        return false;
++    }
++    return std::strstr(err, "LibraryKind(") != nullptr;
++}
++
++inline bool fuxiShouldLogOptionalLibraryRefusal(
++    std::atomic<uint64_t> &logCount,
++    uint64_t limit = 8) {
++    return logCount.fetch_add(1, std::memory_order_relaxed) < limit;
++}
++
++inline bool fuxiShouldReturnNoopCommandBuffer(bool lostRecorded, bool gateBlocked) {
++    return lostRecorded || gateBlocked;
++}
++
++inline bool fuxiCanUseCommandBufferHandle(bool isNoop, const void *handle) {
++    return !isNoop && handle != nullptr;
++}
++
++inline bool fuxiShouldShortCircuitCommitAsNoop(
++    bool gateBlocked,
++    bool isNoop,
++    const void *handle) {
++    return gateBlocked || isNoop || handle == nullptr;
++}
++
++struct FuxiNoopCommandBufferState {
++    bool isNoop = false;
++    bool hasHandle = false;
++    bool committed = false;
++    bool schedulingDelivered = false;
++    bool completionDelivered = false;
++    uint32_t handleReleaseCalls = 0;
++    std::vector<std::function<void(const FuxiNoopCommandBufferState &)>> scheduledHandlers;
++    std::vector<std::function<void(const FuxiNoopCommandBufferState &)>> completedHandlers;
++
++    static FuxiNoopCommandBufferState create(
++        bool lostRecorded,
++        bool gateBlocked,
++        bool (*allocHandle)(void *ctx),
++        void *ctx) {
++        FuxiNoopCommandBufferState state;
++        if (fuxiShouldReturnNoopCommandBuffer(lostRecorded, gateBlocked)) {
++            state.isNoop = true;
++            state.hasHandle = false;
++            return state;
++        }
++        state.hasHandle = (allocHandle != nullptr) ? allocHandle(ctx) : false;
++        return state;
++    }
++
++    const void *opaqueHandle() const {
++        return hasHandle ? reinterpret_cast<const void *>(this) : nullptr;
++    }
++
++    bool canEncode() const {
++        return !committed && fuxiCanUseCommandBufferHandle(isNoop, opaqueHandle());
++    }
++
++    bool canSplit() const {
++        return !committed && fuxiCanUseCommandBufferHandle(isNoop, opaqueHandle());
++    }
++
++    double gpuTime(double (*queryHandleTime)(void *ctx), void *ctx) const {
++        if (!fuxiCanUseCommandBufferHandle(isNoop, opaqueHandle())) {
++            return 0.0;
++        }
++        return queryHandleTime != nullptr ? queryHandleTime(ctx) : 0.0;
++    }
++
++    void addScheduledHandler(std::function<void(const FuxiNoopCommandBufferState &)> cb) {
++        if (!cb) {
++            return;
++        }
++        if (schedulingDelivered) {
++            cb(*this);
++            return;
++        }
++        scheduledHandlers.push_back(std::move(cb));
++    }
++
++    void addCompletedHandler(std::function<void(const FuxiNoopCommandBufferState &)> cb) {
++        if (!cb) {
++            return;
++        }
++        if (completionDelivered) {
++            cb(*this);
++            return;
++        }
++        completedHandlers.push_back(std::move(cb));
++    }
++
++    bool commit(bool gateBlocked, void (*submitHandle)(void *ctx), void *ctx) {
++        if (committed) {
++            return false;
++        }
++        committed = true;
++        if (fuxiShouldShortCircuitCommitAsNoop(gateBlocked, isNoop, opaqueHandle())) {
++            isNoop = true;
++            schedulingDelivered = true;
++            auto sched = std::move(scheduledHandlers);
++            scheduledHandlers.clear();
++            for (const auto &fn : sched) {
++                fn(*this);
++            }
++            completionDelivered = true;
++            auto comp = std::move(completedHandlers);
++            completedHandlers.clear();
++            for (const auto &fn : comp) {
++                fn(*this);
++            }
++            return true;
++        }
++        if (submitHandle != nullptr) {
++            submitHandle(ctx);
++        }
++        return true;
++    }
++
++    void release(void (*releaseHandle)(void *ctx), void *ctx) {
++        if (hasHandle) {
++            hasHandle = false;
++            ++handleReleaseCalls;
++            if (releaseHandle != nullptr) {
++                releaseHandle(ctx);
++            }
++        }
++    }
++};
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index ab51a65..5170b2b 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -39,6 +39,7 @@
+ #include "FuxiNativeABI.h"
+ #include <exception>
+ #include "FuxiLostRaceGuard.h"
++#include "FuxiCommandBufferNoopGuard.h"
+ extern "C" void _objc_msgForward(void);
+ static FuxiNativeHooks gFuxiHooks={};
+ extern "C" void fuxi_native_metal_set_hooks(const FuxiNativeHooks *hooks){gFuxiHooks=*hooks;}
+@@ -2135,7 +2136,7 @@ static void overlapCommitted(void *context,const char *why);
+  if(self){createdUs=nowUs();partUs=createdUs;}
+  return self;
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+-- (void)dealloc { try { @try {[self fuxiDropLeases];nmb_command_buffer_release(_handle);} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
++- (void)dealloc { try { @try {[self fuxiDropLeases];if(_handle)nmb_command_buffer_release(_handle);} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (id<MTLCommandQueue>)commandQueue { try { @try {return (id<MTLCommandQueue>)_queue;} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (BOOL)retainedReferences { try { @try {return YES;} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ // Protected content is not supported (the runtime's AppleOnlyCall::SetProtectionOptions takes Metal's default only): any other option fails
+@@ -2172,6 +2173,7 @@ static void overlapCommitted(void *context,const char *why);
+  if(self.fuxiNoop)return MTLCommandBufferStatusCompleted;
+  if(self.failedLocally)return MTLCommandBufferStatusError;
+  if(self.fuxiOverlapPending){gOverlapStatus++;return MTLCommandBufferStatusCommitted;}   // patch 0020: still on the worker
++ if(!_handle)return MTLCommandBufferStatusCompleted;
+  return (MTLCommandBufferStatus)nmb_command_buffer_status(_handle);
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (NSError *)error { try { @try {
+@@ -2210,13 +2212,13 @@ static void overlapCommitted(void *context,const char *why);
+   return NO;
+  }
+  return YES;} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+-- (CFTimeInterval)GPUStartTime { try { @try {return nmb_command_buffer_gpu_time(_handle,false);} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+-- (CFTimeInterval)GPUEndTime { try { @try {return nmb_command_buffer_gpu_time(_handle,true);} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
++- (CFTimeInterval)GPUStartTime { try { @try {if(!fuxiCanUseCommandBufferHandle(self.fuxiNoop,_handle))return 0;return nmb_command_buffer_gpu_time(_handle,false);} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
++- (CFTimeInterval)GPUEndTime { try { @try {if(!fuxiCanUseCommandBufferHandle(self.fuxiNoop,_handle))return 0;return nmb_command_buffer_gpu_time(_handle,true);} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ // Patch 0016: before an encoder opens, the part encoded since the last split goes to the GPU where it has run for fuxisplit us
+ // and holds an encoder. Its attachments' surfaces are maintained first, as at commit (and again at commit and completion).
+ - (void)fuxiMaybeSplit { try { @try {
+  const uint64_t threshold=fuxiSplitUs();
+- if(!threshold || self.committed || self.encodeFailure || fuxiBlocked())return;
++ if(!threshold || self.committed || self.encodeFailure || !fuxiCanUseCommandBufferHandle(self.fuxiNoop,_handle) || fuxiBlocked())return;
+  if(partEncoders++==0 || splits>=3)return;
+  const uint64_t now=nowUs();
+  if(now-partUs<threshold)return;
+@@ -2242,6 +2244,7 @@ static void overlapCommitted(void *context,const char *why);
+  encoder.handle=handle;encoder.commandBuffer=self;return encoder;
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoder { try { @try {
++ if(!fuxiCanUseCommandBufferHandle(self.fuxiNoop,_handle))return nil;
+  fuxiOtherWork=true;
+  if(fuxiIsTelemetryClient())gMapsComputeEncs.fetch_add(1,std::memory_order_relaxed);
+  [self fuxiMaybeSplit];
+@@ -2252,12 +2255,14 @@ static void overlapCommitted(void *context,const char *why);
+  return [self computeCommandEncoder];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoder { try { @try {
++ if(!fuxiCanUseCommandBufferHandle(self.fuxiNoop,_handle))return nil;
+  gBlits++;encodedWork.blits++;fuxiOtherWork=true;
+  if(fuxiIsTelemetryClient())gMapsBlitEncs.fetch_add(1,std::memory_order_relaxed);
+  [self fuxiMaybeSplit];
+  return [self encoder:[NBBlitEncoder new] handle:self.committed?nullptr:nmb_blit_encoder_new(_handle) what:@"blitCommandEncoder"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d { try { @try {
++ if(!fuxiCanUseCommandBufferHandle(self.fuxiNoop,_handle))return nil;
+  NmbRenderPassDescriptor pass={};
+  {
+   id<MTLTexture> first=d.colorAttachments[0].texture;
+@@ -2418,7 +2423,7 @@ static void overlapCommitted(void *context,const char *why);
+  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
+  if(self.committed){[self refuse:@"event encoded after commit"];return;}
+  if(signal)[_fuxiSignals addObject:@[event,@(value)]];
+- if(fuxiBlocked())return;
++ if(fuxiBlocked() || !fuxiCanUseCommandBufferHandle(self.fuxiNoop,_handle))return;
+  NmbEvent *handle=[(NBEvent *)event handle];
+  if(!(signal?nmb_command_buffer_signal_event(_handle,handle,value):nmb_command_buffer_wait_event(_handle,handle,value)))
+   [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]];
+@@ -2551,7 +2556,7 @@ static void overlapCommitted(void *context,const char *why);
+  dispatch_group_enter(_schedulingHandlers);
+  @synchronized(gInFlight){[gInFlight addObject:self];}
+  if(splits)@synchronized(gSplitOpen){[gSplitOpen removeObject:self];}
+- if(fuxiBlocked()){
++ if(fuxiShouldShortCircuitCommitAsNoop(fuxiBlocked(),self.fuxiNoop,_handle)){
+   self.fuxiNoop=YES;
+   for(NSArray *signal in _fuxiSignals)if(!nmb_shared_event_set_value([(NBEvent *)signal[0] handle],[signal[1] unsignedLongLongValue]))noteProblem(@"survey event signal refused");
+   [self didSchedule];
+@@ -2596,14 +2601,14 @@ static void overlapCommitted(void *context,const char *why);
+ - (void)waitUntilCompleted { try { @try {
+  if(!self.committed)return;
+  const uint64_t began=nowUs();
+- if(!self.failedLocally && !self.fuxiNoop && nmb_command_buffer_wait(_handle,0)!=0)NBLOG(@"native-metal: waitUntilCompleted refused: %@",lastError());
++ if(!self.failedLocally && fuxiCanUseCommandBufferHandle(self.fuxiNoop,_handle) && nmb_command_buffer_wait(_handle,0)!=0)NBLOG(@"native-metal: waitUntilCompleted refused: %@",lastError());
+  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
+  gTimeWaitCompleted.add(began);
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)waitUntilScheduled { try { @try {
+  if(!self.committed)return;
+  const uint64_t began=nowUs();
+- if(!self.failedLocally && !self.fuxiNoop && !nmb_command_buffer_wait_scheduled(_handle)){
++ if(!self.failedLocally && fuxiCanUseCommandBufferHandle(self.fuxiNoop,_handle) && !nmb_command_buffer_wait_scheduled(_handle)){
+   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
+  }
+  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
+@@ -2686,10 +2691,13 @@ static void completed(void *context) {
+ @implementation NBQueue
+ - (void)dealloc { try { @try {nmb_queue_release(_handle);} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (id<MTLCommandBuffer>)commandBuffer { try { @try {
+- if(fuxiRecordLostIfDeviceLost("commandBuffer") || fuxiBlocked()) {
++ if(fuxiShouldReturnNoopCommandBuffer(fuxiRecordLostIfDeviceLost("commandBuffer"),fuxiBlocked())) {
+   (void)fuxiShouldLogRefusal(gLostLatch,true,fuxiLostOps(),"commandBuffer");
+   gProblems++;
+-  return nil;
++  NBCommandBuffer *noop=[NBCommandBuffer new];
++  noop.queue=self;
++  noop.fuxiNoop=YES;
++  return (id<MTLCommandBuffer>)noop;
+  }
+  NmbCommandBuffer *handle=nmb_command_buffer_new(_handle);
+  if(!handle){NBLOG(@"native-metal: commandBuffer refused: %@",lastError());return nil;}
+@@ -3379,19 +3387,33 @@ static BOOL supportsFamilyImpl(id self,MTLGPUFamily family,const void *caller);
+  if(fuxiIsTelemetryClient() && fuxiIs1125x2500((id<MTLTexture>)texture))gMapsSz1125Mk.fetch_add(1,std::memory_order_relaxed);
+  return (id<MTLTexture>)texture;
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
++- (id<MTLLibrary>)fuxiFinishNewLibrary:(NmbLibrary *)handle error:(NSError **)error {
++ if(handle) {
++  NBLibrary *library=[NBLibrary new];library.handle=handle;if(error)*error=nil;return (id<MTLLibrary>)library;
++ }
++ const char *rawErr=nmb_last_error();
++ const std::string errCopy=rawErr?rawErr:"";
++ const bool devLost=(gDevice && nmb_device_is_lost(gDevice));
++ static std::atomic<uint64_t> gOptionalLibraryLogs{0};
++ if(fuxiIsOptionalUnsupportedLibraryError(devLost,errCopy.c_str())) {
++  if(fuxiShouldLogOptionalLibraryRefusal(gOptionalLibraryLogs))
++   NSLog(@"native-metal: optional unsupported metallib kind refused without fault: %s",errCopy.c_str());
++  if(error)*error=[NSError errorWithDomain:@"org.fuxi.native-metal.optional" code:-1 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithUTF8String:errCopy.c_str()]}];
++  return nil;
++ }
++ return failWith<id<MTLLibrary>>(error,@"library",nil);
++}
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error { try { @try {
+  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);
+  const uint64_t libraryBegan=nowUs();
+  NmbLibrary *handle=nmb_library_new(gDevice,bytes,size,false);(void)mapped;gTimeLibrary.add(libraryBegan);
+- if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+- NBLibrary *library=[NBLibrary new];library.handle=handle;if(error)*error=nil;return (id<MTLLibrary>)library;
++ return [self fuxiFinishNewLibrary:handle error:error];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error { try { @try {
+  NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;if(!bytes){noteProblem(@"missing library or buffer bytes");return nil;}
+  const uint64_t libraryBegan=nowUs();
+  NmbLibrary *handle=nmb_library_new(gDevice,bytes.bytes,bytes.length,false);gTimeLibrary.add(libraryBegan);
+- if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+- NBLibrary *library=[NBLibrary new];library.handle=handle;if(error)*error=nil;return (id<MTLLibrary>)library;
++ return [self fuxiFinishNewLibrary:handle error:error];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error { try { @try {
+  if(!url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}

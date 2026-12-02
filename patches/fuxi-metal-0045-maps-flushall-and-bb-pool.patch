@@ -1,0 +1,132 @@
+diff --git a/tools/fuxi-metal/ClientSetup.hpp b/tools/fuxi-metal/ClientSetup.hpp
+index 6657be5..bfbaba0 100644
+--- a/tools/fuxi-metal/ClientSetup.hpp
++++ b/tools/fuxi-metal/ClientSetup.hpp
+@@ -48,7 +48,13 @@ inline bool tuDebugHasToken(const char *flags,const char *flag) {
+ // Keep user/loader fuxitudebug= flags intact in kern.bootargs (so NativeBridgeMetalFrontend still sees `hyb`/`dcpreserve`),
+ // while ensuring TU_DEBUG passed to Turnip retains `sysmem` unless `gmem`, `forcebin`, or `fuxigpugmem=1` is explicit,
+ // and never runs `gmem` with concurrent resolves enabled on A740.
+-inline bool resolveTurnipDebugFlags(const char *flags,bool gmemPolicy,char *out,size_t capacity) {
++inline bool turnipProcessNeedsFlushAll(const char *process) {
++ if(!process || !*process)return false;
++ const char *slash=strrchr(process,'/');
++ const char *name=slash?slash+1:process;
++ return !strcmp(name,"Maps") || !strcmp(name,"com.apple.MapKit.SnapshotService");
++}
++inline bool resolveTurnipDebugFlags(const char *flags,bool gmemPolicy,char *out,size_t capacity,bool flushAll=false) {
+  if(!flags || !*flags || !out || !capacity)return false;
+  const bool hasSysmem=tuDebugHasToken(flags,"sysmem");
+  const bool hasGmem=tuDebugHasToken(flags,"gmem");
+@@ -60,28 +66,33 @@ inline bool resolveTurnipDebugFlags(const char *flags,bool gmemPolicy,char *out,
+  } else if(hasGmem && !hasSysmem && !hasNoConcurrent){
+   prefix="noconcurrentresolves,";
+  }
+- const int n=snprintf(out,capacity,"%s%s",prefix,flags);
++ const char *suffix=(flushAll && !tuDebugHasToken(flags,"flushall"))?",flushall":"";
++ const int n=snprintf(out,capacity,"%s%s%s",prefix,flags,suffix);
+  return n>0 && size_t(n)<capacity;
+ }
+-template<class Environment> void setupTurnipWithFlags(const char *flags,bool gmemPolicy,Environment env) {
++template<class Environment> void setupTurnipWithFlags(const char *flags,bool gmemPolicy,Environment env,bool flushAll=false) {
++ const char *base=(flags && *flags)?flags:(gmemPolicy?"nocb,noconcurrentresolves":"sysmem,nocb");
++ char resolved[192]={};
++ const char *effective=resolveTurnipDebugFlags(base,gmemPolicy,resolved,sizeof(resolved),flushAll)?resolved:base;
++ env("TU_DEBUG",effective,0);
+  if(flags && *flags){
+-  char resolved[192]={};
+-  const char *effective=resolveTurnipDebugFlags(flags,gmemPolicy,resolved,sizeof(resolved))?resolved:flags;
+-  env("TU_DEBUG",effective,0);
+   static bool told;if(!told){told=true;fprintf(stderr,"FUXI MTL: TU_DEBUG default from boot fuxitudebug=%s effective=%s\n",flags,effective);}
+-  return;
++ } else if(flushAll){
++  static bool toldProc;if(!toldProc){toldProc=true;fprintf(stderr,"FUXI MTL: TU_DEBUG process flushall effective=%s\n",effective);}
+  }
+- env("TU_DEBUG",gmemPolicy?"nocb,noconcurrentresolves":"sysmem,nocb",0);
+ }
+-template<class Environment> void setupTurnip(Environment env) {
++template<class Environment> void setupTurnip(Environment env,const char *process) {
+  // Preserve an explicit diagnostic override, including an empty one.
+  // fuxigpugmem=1 drops sysmem to test Turnip's tiled GMEM path; UniXNU saw
+  // GMEM hangs on A740 (metal-m9m.md), so it stays opt-in. fuxitudebug= replaces both defaults,
+  // guarded by resolveTurnipDebugFlags so non-mode flags like `nocb,hyb,dcpreserve` do not silently drop `sysmem`.
+  // GMEM keeps concurrent resolves off: on the Fuxi A740 with them on, bin stores overlapping the next bin left
+  // rows of recycled CoreAnimation surfaces unwritten (stale content in bands); off, the frames match sysmem.
+- setupTurnipWithFlags(tuDebugBootFlags(),systemTranslationPolicy().gmem,env);
++ // Maps / MapKit SnapshotService opt into `,flushall` per-process to prevent sysmem horizontal black cuts
++ // while keeping backboardd / SpringBoard / Weather off `flushall` for 120Hz fluidity.
++ setupTurnipWithFlags(tuDebugBootFlags(),systemTranslationPolicy().gmem,env,turnipProcessNeedsFlushAll(process));
+ }
++template<class Environment> void setupTurnip(Environment env){setupTurnip(env,nullptr);}
+ inline void setupTurnip(){setupTurnip([](const char *key,const char *value,int overwrite){return setenv(key,value,overwrite);});}
+ 
+ inline bool m2vDcpRangeEqualsIgnoreCase(const char *p,size_t len,const char *lit) {
+@@ -226,11 +237,13 @@ template<class Environment> void setupDiagBootFlagsWithFlags(const char *flags,E
+ template<class Environment,class Preference>
+ void setupMetalClient(bool admitted,const char *process,Environment env,Preference preference) {
+  if(!admitted)return;
+- setupTurnip(env);
++ setupTurnip(env,process);
+  setupDontCarePreserve(admitted,process,env);
+  setupDiagBootFlagsWithFlags(tuDebugBootFlags(),env);
+  if(!strcmp(process,"backboardd")){
+   env("CA_DISABLE_FRAMEBUFFER_COMPRESSION","1",1);
++  env("FUXI_M2V_IMAGE_POOL_MB","192",0);
++  env("FUXI_M2V_IMAGE_POOL_IMAGES","512",0);
+   preference("CAEnableFramebufferCompression");
+   preference("CAEnableDeepFramebuffer");
+  }
+diff --git a/tools/fuxi-metal/ClientSetupTests.cpp b/tools/fuxi-metal/ClientSetupTests.cpp
+index cb48b46..fb747db 100644
+--- a/tools/fuxi-metal/ClientSetupTests.cpp
++++ b/tools/fuxi-metal/ClientSetupTests.cpp
+@@ -99,5 +99,49 @@ int main(){
+  values["FUXI_M2V_LOG_WARNINGS"]="0";
+  fuxi::setupDiagBootFlagsWithFlags("m2vwarn,exactresolve",env);
+  assert(values.at("FUXI_M2V_LOG_WARNINGS")=="0");
+- puts("PASS: admitted-only startup, sysmem/nocb default and override, render-server/client compression policy via hooks, fuxitudebug parsing, m2v dont-care preserve setup, safe tudebug & diag flags");
++ assert(fuxi::turnipProcessNeedsFlushAll("Maps"));
++ assert(fuxi::turnipProcessNeedsFlushAll("/Applications/Maps.app/Maps"));
++ assert(fuxi::turnipProcessNeedsFlushAll("com.apple.MapKit.SnapshotService"));
++ assert(!fuxi::turnipProcessNeedsFlushAll("backboardd") && !fuxi::turnipProcessNeedsFlushAll("Weather") && !fuxi::turnipProcessNeedsFlushAll("SpringBoard"));
++ assert(!fuxi::turnipProcessNeedsFlushAll("MapsHelper") && !fuxi::turnipProcessNeedsFlushAll(nullptr));
++ assert(fuxi::resolveTurnipDebugFlags("nocb,hyb",false,resolved,sizeof(resolved),true) && !strcmp(resolved,"sysmem,nocb,hyb,flushall"));
++ assert(fuxi::resolveTurnipDebugFlags("sysmem,nocb,hyb,flushall",false,resolved,sizeof(resolved),true) && !strcmp(resolved,"sysmem,nocb,hyb,flushall"));
++ unsetenv("FUXI_MTL_TEST_BOOTARGS");
++ values.clear();preferences.clear();
++ fuxi::setupMetalClient(true,"Maps",env,pref);
++ assert(values.at("TU_DEBUG")=="sysmem,nocb,flushall");
++ assert(values.count("FUXI_M2V_IMAGE_POOL_MB")==0 && values.count("FUXI_M2V_IMAGE_POOL_IMAGES")==0);
++ values.clear();preferences.clear();
++ fuxi::setupMetalClient(true,"com.apple.MapKit.SnapshotService",env,pref);
++ assert(values.at("TU_DEBUG")=="sysmem,nocb,flushall");
++ assert(values.count("FUXI_M2V_IMAGE_POOL_MB")==0 && values.count("FUXI_M2V_IMAGE_POOL_IMAGES")==0);
++ values.clear();preferences.clear();
++ fuxi::setupMetalClient(true,"Weather",env,pref);
++ assert(values.at("TU_DEBUG")=="sysmem,nocb");
++ assert(values.count("FUXI_M2V_IMAGE_POOL_MB")==0 && values.count("FUXI_M2V_IMAGE_POOL_IMAGES")==0);
++ values.clear();preferences.clear();
++ fuxi::setupMetalClient(true,"backboardd",env,pref);
++ assert(values.at("TU_DEBUG")=="sysmem,nocb");
++ assert(values.at("FUXI_M2V_IMAGE_POOL_MB")=="192" && values.at("FUXI_M2V_IMAGE_POOL_IMAGES")=="512");
++ values.clear();preferences.clear();
++ values["FUXI_M2V_IMAGE_POOL_MB"]="128";
++ values["FUXI_M2V_IMAGE_POOL_IMAGES"]="256";
++ fuxi::setupMetalClient(true,"backboardd",env,pref);
++ assert(values.at("FUXI_M2V_IMAGE_POOL_MB")=="128" && values.at("FUXI_M2V_IMAGE_POOL_IMAGES")=="256");
++ values.clear();
++ fuxi::setupTurnipWithFlags("nocb,hyb",false,env,fuxi::turnipProcessNeedsFlushAll("Maps"));
++ assert(values.at("TU_DEBUG")=="sysmem,nocb,hyb,flushall");
++ values.clear();
++ fuxi::setupTurnipWithFlags("nocb,hyb",false,env,fuxi::turnipProcessNeedsFlushAll("com.apple.MapKit.SnapshotService"));
++ assert(values.at("TU_DEBUG")=="sysmem,nocb,hyb,flushall");
++ values.clear();
++ fuxi::setupTurnipWithFlags("nocb,hyb",false,env,fuxi::turnipProcessNeedsFlushAll("backboardd"));
++ assert(values.at("TU_DEBUG")=="sysmem,nocb,hyb");
++ values.clear();
++ fuxi::setupTurnipWithFlags("nocb,hyb,flushall",false,env,true);
++ assert(values.at("TU_DEBUG")=="sysmem,nocb,hyb,flushall");
++ values["TU_DEBUG"]="sysmem,nocb";
++ fuxi::setupMetalClient(true,"Maps",env,pref);
++ assert(values.at("TU_DEBUG")=="sysmem,nocb");
++ puts("PASS: admitted-only startup, sysmem/nocb default and override, render-server/client compression policy via hooks, fuxitudebug parsing, m2v dont-care preserve setup, safe tudebug & diag flags, maps per-process flushall");
+ }
