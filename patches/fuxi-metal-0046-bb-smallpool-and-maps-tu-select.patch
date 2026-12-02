@@ -1,0 +1,348 @@
+diff --git a/tools/fuxi-metal/ClientSetup.hpp b/tools/fuxi-metal/ClientSetup.hpp
+index bfbaba0..9611fac 100644
+--- a/tools/fuxi-metal/ClientSetup.hpp
++++ b/tools/fuxi-metal/ClientSetup.hpp
+@@ -45,16 +45,119 @@ inline bool tuDebugHasToken(const char *flags,const char *flag) {
+  }
+  return false;
+ }
++inline bool parseAdtU32LeBounded(const uint8_t *bytes,size_t len,uint32_t maxVal,uint32_t &outValue) {
++ if(!bytes || len!=4)return false;
++ const uint32_t v=uint32_t(bytes[0])|(uint32_t(bytes[1])<<8)|(uint32_t(bytes[2])<<16)|(uint32_t(bytes[3])<<24);
++ if(v>maxVal)return false;
++ outValue=v;return true;
++}
++inline bool parseM2vDcpAdtU32(const uint8_t *bytes,size_t len,bool &outValue) {
++ uint32_t v=0;
++ if(!parseAdtU32LeBounded(bytes,len,1,v))return false;
++ outValue=(v==1);return true;
++}
++inline bool readChosenAdtU32(const char *propName,const char *hostTestEnv,uint32_t maxVal,uint32_t &outValue) {
++ outValue=0;
++ if(!propName || !*propName)return false;
++#if defined(FUXI_MTL_HOST_TEST) || !defined(__APPLE__)
++ (void)propName;
++ if(!hostTestEnv || !*hostTestEnv)return false;
++ const char *test=getenv(hostTestEnv);
++ if(!test || !*test)return false;
++ uint32_t acc=0;
++ for(const unsigned char *p=reinterpret_cast<const unsigned char *>(test);*p;++p){
++  if(*p<'0' || *p>'9')return false;
++  const uint32_t digit=uint32_t(*p-'0');
++  if(digit>maxVal || acc>(maxVal-digit)/10u)return false;
++  acc=acc*10u+digit;
++ }
++ if(acc>maxVal)return false;
++ outValue=acc;return true;
++#else
++ (void)hostTestEnv;
++ void *io=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_NOW|RTLD_LOCAL);
++ void *cf=dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",RTLD_NOW|RTLD_LOCAL);
++ bool ok=false;
++ if(io && cf){
++  auto entryFromPath=(uint32_t(*)(uint32_t,const char *))dlsym(io,"IORegistryEntryFromPath");
++  auto copyProp=(const void *(*)(uint32_t,const void *,const void *,uint32_t))dlsym(io,"IORegistryEntryCreateCFProperty");
++  auto objRelease=(int(*)(uint32_t))dlsym(io,"IOObjectRelease");
++  auto cfStrCreate=(const void *(*)(const void *,const char *,uint32_t))dlsym(cf,"CFStringCreateWithCString");
++  auto cfRelease=(void(*)(const void *))dlsym(cf,"CFRelease");
++  auto cfGetTypeID=(unsigned long(*)(const void *))dlsym(cf,"CFGetTypeID");
++  auto cfDataTypeID=(unsigned long(*)())dlsym(cf,"CFDataGetTypeID");
++  auto cfDataLen=(long(*)(const void *))dlsym(cf,"CFDataGetLength");
++  auto cfDataPtr=(const uint8_t *(*)(const void *))dlsym(cf,"CFDataGetBytePtr");
++  auto cfNumberTypeID=(unsigned long(*)())dlsym(cf,"CFNumberGetTypeID");
++  auto cfNumberVal=(int(*)(const void *,long,void *))dlsym(cf,"CFNumberGetValue");
++  if(entryFromPath && copyProp && objRelease && cfStrCreate && cfRelease && cfGetTypeID){
++   uint32_t chosen=entryFromPath(0,"IODeviceTree:/chosen");
++   if(chosen){
++    const void *key=cfStrCreate(nullptr,propName,0x08000100u);
++    if(key){
++     const void *val=copyProp(chosen,key,nullptr,0);
++     if(val){
++      unsigned long tid=cfGetTypeID(val);
++      if(cfDataTypeID && cfDataLen && cfDataPtr && tid==cfDataTypeID()){
++       long n=cfDataLen(val);
++       if(n>0)ok=parseAdtU32LeBounded(cfDataPtr(val),size_t(n),maxVal,outValue);
++      } else if(cfNumberTypeID && cfNumberVal && tid==cfNumberTypeID()){
++       int64_t num=-1;
++       if(cfNumberVal(val,4,&num) && num>=0 && num<=int64_t(maxVal)){outValue=uint32_t(num);ok=true;}
++      }
++      cfRelease(val);
++     }
++     cfRelease(key);
++    }
++    objRelease(chosen);
++   }
++  }
++ }
++ if(io)dlclose(io);
++ if(cf)dlclose(cf);
++ return ok;
++#endif
++}
++inline bool systemAdtM2vDcp(bool &outValue) {
++ uint32_t v=0;
++ if(!readChosenAdtU32("fuxi,m2v-dcp","FUXI_MTL_TEST_ADT_M2V_DCP",1,v)){outValue=false;return false;}
++ outValue=(v==1);return true;
++}
++inline uint32_t systemAdtMapsTuMode() {
++ uint32_t v=0;
++ return readChosenAdtU32("fuxi,maps-tu","FUXI_MTL_TEST_ADT_MAPS_TU",3,v)?v:0u;
++}
+ // Keep user/loader fuxitudebug= flags intact in kern.bootargs (so NativeBridgeMetalFrontend still sees `hyb`/`dcpreserve`),
+ // while ensuring TU_DEBUG passed to Turnip retains `sysmem` unless `gmem`, `forcebin`, or `fuxigpugmem=1` is explicit,
+ // and never runs `gmem` with concurrent resolves enabled on A740.
+-inline bool turnipProcessNeedsFlushAll(const char *process) {
++inline bool turnipProcessIsMaps(const char *process) {
+  if(!process || !*process)return false;
+  const char *slash=strrchr(process,'/');
+  const char *name=slash?slash+1:process;
+  return !strcmp(name,"Maps") || !strcmp(name,"com.apple.MapKit.SnapshotService");
+ }
+-inline bool resolveTurnipDebugFlags(const char *flags,bool gmemPolicy,char *out,size_t capacity,bool flushAll=false) {
++inline bool turnipProcessNeedsFlushAll(const char *process) {
++ return turnipProcessIsMaps(process);
++}
++inline const char *mapsTuModeExtraToken(uint32_t mode) {
++ switch(mode){
++  case 0: return "flushall";
++  case 1: return "syncdraw";
++  case 2: return "rast_order";
++  case 3: return "";
++  default: return "flushall";
++ }
++}
++inline const char *mapsTuModeName(uint32_t mode) {
++ switch(mode){
++  case 0: return "flushall";
++  case 1: return "syncdraw";
++  case 2: return "rast_order";
++  case 3: return "pure";
++  default: return "flushall";
++ }
++}
++inline bool resolveTurnipDebugFlagsForToken(const char *flags,bool gmemPolicy,char *out,size_t capacity,const char *extraToken) {
+  if(!flags || !*flags || !out || !capacity)return false;
+  const bool hasSysmem=tuDebugHasToken(flags,"sysmem");
+  const bool hasGmem=tuDebugHasToken(flags,"gmem");
+@@ -66,21 +169,32 @@ inline bool resolveTurnipDebugFlags(const char *flags,bool gmemPolicy,char *out,
+  } else if(hasGmem && !hasSysmem && !hasNoConcurrent){
+   prefix="noconcurrentresolves,";
+  }
+- const char *suffix=(flushAll && !tuDebugHasToken(flags,"flushall"))?",flushall":"";
+- const int n=snprintf(out,capacity,"%s%s%s",prefix,flags,suffix);
++ const bool addToken=(extraToken && *extraToken && !tuDebugHasToken(flags,extraToken));
++ const int n=addToken
++  ? snprintf(out,capacity,"%s%s,%s",prefix,flags,extraToken)
++  : snprintf(out,capacity,"%s%s",prefix,flags);
+  return n>0 && size_t(n)<capacity;
+ }
+-template<class Environment> void setupTurnipWithFlags(const char *flags,bool gmemPolicy,Environment env,bool flushAll=false) {
++inline bool resolveTurnipDebugFlags(const char *flags,bool gmemPolicy,char *out,size_t capacity,bool flushAll=false) {
++ return resolveTurnipDebugFlagsForToken(flags,gmemPolicy,out,capacity,flushAll?"flushall":nullptr);
++}
++template<class Environment>
++void setupTurnipWithMapsMode(const char *flags,bool gmemPolicy,Environment env,bool isMaps,uint32_t mapsMode) {
+  const char *base=(flags && *flags)?flags:(gmemPolicy?"nocb,noconcurrentresolves":"sysmem,nocb");
++ const char *extra=isMaps?mapsTuModeExtraToken(mapsMode):nullptr;
+  char resolved[192]={};
+- const char *effective=resolveTurnipDebugFlags(base,gmemPolicy,resolved,sizeof(resolved),flushAll)?resolved:base;
++ const char *effective=resolveTurnipDebugFlagsForToken(base,gmemPolicy,resolved,sizeof(resolved),extra)?resolved:base;
+  env("TU_DEBUG",effective,0);
++ if(isMaps){
++  static bool toldMaps;if(!toldMaps){toldMaps=true;fprintf(stderr,"FUXI MTL: TU_DEBUG maps mode=%s effective=%s\n",mapsTuModeName(mapsMode),effective);}
++ }
+  if(flags && *flags){
+   static bool told;if(!told){told=true;fprintf(stderr,"FUXI MTL: TU_DEBUG default from boot fuxitudebug=%s effective=%s\n",flags,effective);}
+- } else if(flushAll){
+-  static bool toldProc;if(!toldProc){toldProc=true;fprintf(stderr,"FUXI MTL: TU_DEBUG process flushall effective=%s\n",effective);}
+  }
+ }
++template<class Environment> void setupTurnipWithFlags(const char *flags,bool gmemPolicy,Environment env,bool flushAll=false) {
++ setupTurnipWithMapsMode(flags,gmemPolicy,env,flushAll,0u);
++}
+ template<class Environment> void setupTurnip(Environment env,const char *process) {
+  // Preserve an explicit diagnostic override, including an empty one.
+  // fuxigpugmem=1 drops sysmem to test Turnip's tiled GMEM path; UniXNU saw
+@@ -88,9 +202,11 @@ template<class Environment> void setupTurnip(Environment env,const char *process
+  // guarded by resolveTurnipDebugFlags so non-mode flags like `nocb,hyb,dcpreserve` do not silently drop `sysmem`.
+  // GMEM keeps concurrent resolves off: on the Fuxi A740 with them on, bin stores overlapping the next bin left
+  // rows of recycled CoreAnimation surfaces unwritten (stale content in bands); off, the frames match sysmem.
+- // Maps / MapKit SnapshotService opt into `,flushall` per-process to prevent sysmem horizontal black cuts
+- // while keeping backboardd / SpringBoard / Weather off `flushall` for 120Hz fluidity.
+- setupTurnipWithFlags(tuDebugBootFlags(),systemTranslationPolicy().gmem,env,turnipProcessNeedsFlushAll(process));
++ // Maps / MapKit SnapshotService select per-process TU_DEBUG suffix from ADT `/chosen fuxi,maps-tu` (0=flushall,
++ // 1=syncdraw, 2=rast_order, 3=pure sysmem,nocb,hyb) while keeping backboardd / SpringBoard / Weather untouched.
++ const bool isMaps=turnipProcessIsMaps(process);
++ const uint32_t mapsMode=isMaps?systemAdtMapsTuMode():0u;
++ setupTurnipWithMapsMode(tuDebugBootFlags(),systemTranslationPolicy().gmem,env,isMaps,mapsMode);
+ }
+ template<class Environment> void setupTurnip(Environment env){setupTurnip(env,nullptr);}
+ inline void setupTurnip(){setupTurnip([](const char *key,const char *value,int overwrite){return setenv(key,value,overwrite);});}
+@@ -136,72 +252,7 @@ inline bool m2vDcpBootValue(const char *args,bool &outValue) {
+  return false;
+ }
+ inline bool m2vDcpTuDebugHas(const char *flags,const char *flag) {
+- if(!flags || !*flags || !flag || !*flag)return false;
+- const size_t flen=strlen(flag);
+- for(const char *f=flags;*f;){
+-  const char *stop=f;while(*stop && *stop!=',')++stop;
+-  if(size_t(stop-f)==flen && !strncmp(f,flag,flen))return true;
+-  f=*stop?stop+1:stop;
+- }
+- return false;
+-}
+-inline bool parseM2vDcpAdtU32(const uint8_t *bytes,size_t len,bool &outValue) {
+- if(!bytes || len!=4)return false;
+- const uint32_t v=uint32_t(bytes[0])|(uint32_t(bytes[1])<<8)|(uint32_t(bytes[2])<<16)|(uint32_t(bytes[3])<<24);
+- if(v>1)return false;
+- outValue=(v==1);return true;
+-}
+-inline bool systemAdtM2vDcp(bool &outValue) {
+- outValue=false;
+-#if defined(FUXI_MTL_HOST_TEST) || !defined(__APPLE__)
+- const char *test=getenv("FUXI_MTL_TEST_ADT_M2V_DCP");
+- if(!test || !*test)return false;
+- if(!strcmp(test,"1")){outValue=true;return true;}
+- if(!strcmp(test,"0")){outValue=false;return true;}
+- return false;
+-#else
+- void *io=dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",RTLD_NOW|RTLD_LOCAL);
+- void *cf=dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",RTLD_NOW|RTLD_LOCAL);
+- bool ok=false;
+- if(io && cf){
+-  auto entryFromPath=(uint32_t(*)(uint32_t,const char *))dlsym(io,"IORegistryEntryFromPath");
+-  auto copyProp=(const void *(*)(uint32_t,const void *,const void *,uint32_t))dlsym(io,"IORegistryEntryCreateCFProperty");
+-  auto objRelease=(int(*)(uint32_t))dlsym(io,"IOObjectRelease");
+-  auto cfStrCreate=(const void *(*)(const void *,const char *,uint32_t))dlsym(cf,"CFStringCreateWithCString");
+-  auto cfRelease=(void(*)(const void *))dlsym(cf,"CFRelease");
+-  auto cfGetTypeID=(unsigned long(*)(const void *))dlsym(cf,"CFGetTypeID");
+-  auto cfDataTypeID=(unsigned long(*)())dlsym(cf,"CFDataGetTypeID");
+-  auto cfDataLen=(long(*)(const void *))dlsym(cf,"CFDataGetLength");
+-  auto cfDataPtr=(const uint8_t *(*)(const void *))dlsym(cf,"CFDataGetBytePtr");
+-  auto cfNumberTypeID=(unsigned long(*)())dlsym(cf,"CFNumberGetTypeID");
+-  auto cfNumberVal=(int(*)(const void *,long,void *))dlsym(cf,"CFNumberGetValue");
+-  if(entryFromPath && copyProp && objRelease && cfStrCreate && cfRelease && cfGetTypeID){
+-   uint32_t chosen=entryFromPath(0,"IODeviceTree:/chosen");
+-   if(chosen){
+-    const void *key=cfStrCreate(nullptr,"fuxi,m2v-dcp",0x08000100u);
+-    if(key){
+-     const void *val=copyProp(chosen,key,nullptr,0);
+-     if(val){
+-      unsigned long tid=cfGetTypeID(val);
+-      if(cfDataTypeID && cfDataLen && cfDataPtr && tid==cfDataTypeID()){
+-       long n=cfDataLen(val);
+-       if(n>0)ok=parseM2vDcpAdtU32(cfDataPtr(val),size_t(n),outValue);
+-      } else if(cfNumberTypeID && cfNumberVal && tid==cfNumberTypeID()){
+-       int64_t num=-1;
+-       if(cfNumberVal(val,4,&num) && (num==0 || num==1)){outValue=(num==1);ok=true;}
+-      }
+-      cfRelease(val);
+-     }
+-     cfRelease(key);
+-    }
+-    objRelease(chosen);
+-   }
+-  }
+- }
+- if(io)dlclose(io);
+- if(cf)dlclose(cf);
+- return ok;
+-#endif
++ return tuDebugHasToken(flags,flag);
+ }
+ inline bool resolveDontCarePreserve(bool admitted,const char *process,const char *existingEnv,const char *bootargs,bool adtPresent,bool adtValue,const char *&source) {
+  if(!admitted || !m2vDcpProcessAllowed(process)){source="denied";return false;}
+@@ -242,8 +293,10 @@ void setupMetalClient(bool admitted,const char *process,Environment env,Preferen
+  setupDiagBootFlagsWithFlags(tuDebugBootFlags(),env);
+  if(!strcmp(process,"backboardd")){
+   env("CA_DISABLE_FRAMEBUFFER_COMPRESSION","1",1);
+-  env("FUXI_M2V_IMAGE_POOL_MB","192",0);
+-  env("FUXI_M2V_IMAGE_POOL_IMAGES","512",0);
++  env("FUXI_M2V_IMAGE_POOL_MB","224",0);
++  env("FUXI_M2V_IMAGE_POOL_IMAGES","768",0);
++  env("FUXI_M2V_SMALL_POOL_MB","64",0);
++  env("FUXI_M2V_SMALL_POOL_IMAGES","512",0);
+   preference("CAEnableFramebufferCompression");
+   preference("CAEnableDeepFramebuffer");
+  }
+diff --git a/tools/fuxi-metal/ClientSetupTests.cpp b/tools/fuxi-metal/ClientSetupTests.cpp
+index fb747db..082a1b4 100644
+--- a/tools/fuxi-metal/ClientSetupTests.cpp
++++ b/tools/fuxi-metal/ClientSetupTests.cpp
+@@ -122,12 +122,16 @@ int main(){
+  values.clear();preferences.clear();
+  fuxi::setupMetalClient(true,"backboardd",env,pref);
+  assert(values.at("TU_DEBUG")=="sysmem,nocb");
+- assert(values.at("FUXI_M2V_IMAGE_POOL_MB")=="192" && values.at("FUXI_M2V_IMAGE_POOL_IMAGES")=="512");
++ assert(values.at("FUXI_M2V_IMAGE_POOL_MB")=="224" && values.at("FUXI_M2V_IMAGE_POOL_IMAGES")=="768");
++ assert(values.at("FUXI_M2V_SMALL_POOL_MB")=="64" && values.at("FUXI_M2V_SMALL_POOL_IMAGES")=="512");
+  values.clear();preferences.clear();
+  values["FUXI_M2V_IMAGE_POOL_MB"]="128";
+  values["FUXI_M2V_IMAGE_POOL_IMAGES"]="256";
++ values["FUXI_M2V_SMALL_POOL_MB"]="48";
++ values["FUXI_M2V_SMALL_POOL_IMAGES"]="320";
+  fuxi::setupMetalClient(true,"backboardd",env,pref);
+  assert(values.at("FUXI_M2V_IMAGE_POOL_MB")=="128" && values.at("FUXI_M2V_IMAGE_POOL_IMAGES")=="256");
++ assert(values.at("FUXI_M2V_SMALL_POOL_MB")=="48" && values.at("FUXI_M2V_SMALL_POOL_IMAGES")=="320");
+  values.clear();
+  fuxi::setupTurnipWithFlags("nocb,hyb",false,env,fuxi::turnipProcessNeedsFlushAll("Maps"));
+  assert(values.at("TU_DEBUG")=="sysmem,nocb,hyb,flushall");
+@@ -143,5 +147,57 @@ int main(){
+  values["TU_DEBUG"]="sysmem,nocb";
+  fuxi::setupMetalClient(true,"Maps",env,pref);
+  assert(values.at("TU_DEBUG")=="sysmem,nocb");
+- puts("PASS: admitted-only startup, sysmem/nocb default and override, render-server/client compression policy via hooks, fuxitudebug parsing, m2v dont-care preserve setup, safe tudebug & diag flags, maps per-process flushall");
++ // 0046: Shared ADT uint32 parser & fuxi,maps-tu per-process TU_DEBUG matrix (0=flushall, 1=syncdraw, 2=rast_order, 3=pure)
++ uint32_t adtU32=99;
++ const uint8_t adtThree[4]={3,0,0,0},adtFour[4]={4,0,0,0};
++ assert(fuxi::parseAdtU32LeBounded(adtZero,4,3,adtU32) && adtU32==0);
++ assert(fuxi::parseAdtU32LeBounded(adtOne,4,3,adtU32) && adtU32==1);
++ assert(fuxi::parseAdtU32LeBounded(adtTwo,4,3,adtU32) && adtU32==2);
++ assert(fuxi::parseAdtU32LeBounded(adtThree,4,3,adtU32) && adtU32==3);
++ assert(!fuxi::parseAdtU32LeBounded(adtFour,4,3,adtU32) && !fuxi::parseAdtU32LeBounded(adtThree,3,3,adtU32));
++ assert(fuxi::turnipProcessIsMaps("Maps") && fuxi::turnipProcessIsMaps("/Applications/Maps.app/Maps"));
++ assert(fuxi::turnipProcessIsMaps("com.apple.MapKit.SnapshotService"));
++ assert(!fuxi::turnipProcessIsMaps("backboardd") && !fuxi::turnipProcessIsMaps("SpringBoard") && !fuxi::turnipProcessIsMaps("Weather"));
++ assert(fuxi::resolveTurnipDebugFlagsForToken("nocb,hyb",false,resolved,sizeof(resolved),"flushall") && !strcmp(resolved,"sysmem,nocb,hyb,flushall"));
++ assert(fuxi::resolveTurnipDebugFlagsForToken("nocb,hyb",false,resolved,sizeof(resolved),"syncdraw") && !strcmp(resolved,"sysmem,nocb,hyb,syncdraw"));
++ assert(fuxi::resolveTurnipDebugFlagsForToken("nocb,hyb,syncdraw",false,resolved,sizeof(resolved),"syncdraw") && !strcmp(resolved,"sysmem,nocb,hyb,syncdraw"));
++ assert(fuxi::resolveTurnipDebugFlagsForToken("nocb,hyb",false,resolved,sizeof(resolved),"rast_order") && !strcmp(resolved,"sysmem,nocb,hyb,rast_order"));
++ assert(fuxi::resolveTurnipDebugFlagsForToken("nocb,hyb,rast_order",false,resolved,sizeof(resolved),"rast_order") && !strcmp(resolved,"sysmem,nocb,hyb,rast_order"));
++ assert(fuxi::resolveTurnipDebugFlagsForToken("nocb,hyb",false,resolved,sizeof(resolved),"") && !strcmp(resolved,"sysmem,nocb,hyb"));
++ unsetenv("FUXI_MTL_TEST_ADT_MAPS_TU");
++ assert(fuxi::systemAdtMapsTuMode()==0);
++ setenv("FUXI_MTL_TEST_ADT_MAPS_TU","0",1);assert(fuxi::systemAdtMapsTuMode()==0);
++ setenv("FUXI_MTL_TEST_ADT_MAPS_TU","1",1);assert(fuxi::systemAdtMapsTuMode()==1);
++ setenv("FUXI_MTL_TEST_ADT_MAPS_TU","2",1);assert(fuxi::systemAdtMapsTuMode()==2);
++ setenv("FUXI_MTL_TEST_ADT_MAPS_TU","3",1);assert(fuxi::systemAdtMapsTuMode()==3);
++ setenv("FUXI_MTL_TEST_ADT_MAPS_TU","4",1);assert(fuxi::systemAdtMapsTuMode()==0);
++ setenv("FUXI_MTL_TEST_ADT_MAPS_TU","bad",1);assert(fuxi::systemAdtMapsTuMode()==0);
++ const char *expectedMapsMode[4]={"sysmem,nocb,flushall","sysmem,nocb,syncdraw","sysmem,nocb,rast_order","sysmem,nocb"};
++ const char *expectedMapsHyb[4]={"sysmem,nocb,hyb,flushall","sysmem,nocb,hyb,syncdraw","sysmem,nocb,hyb,rast_order","sysmem,nocb,hyb"};
++ for(uint32_t mode=0;mode<4;++mode){
++  char envBuf[4]={(char)('0'+mode),0};
++  setenv("FUXI_MTL_TEST_ADT_MAPS_TU",envBuf,1);
++  for(const char *mapsProc:{"Maps","/Applications/Maps.app/Maps","com.apple.MapKit.SnapshotService"}){
++   values.clear();preferences.clear();
++   fuxi::setupMetalClient(true,mapsProc,env,pref);
++   assert(values.at("TU_DEBUG")==expectedMapsMode[mode]);
++   assert(values.count("FUXI_M2V_SMALL_POOL_MB")==0 && values.count("FUXI_M2V_SMALL_POOL_IMAGES")==0);
++   values.clear();
++   fuxi::setupTurnipWithMapsMode("nocb,hyb",false,env,fuxi::turnipProcessIsMaps(mapsProc),mode);
++   assert(values.at("TU_DEBUG")==expectedMapsHyb[mode]);
++  }
++  for(const char *otherProc:{"backboardd","SpringBoard","Weather"}){
++   values.clear();preferences.clear();
++   fuxi::setupMetalClient(true,otherProc,env,pref);
++   assert(values.at("TU_DEBUG")=="sysmem,nocb");
++   values.clear();
++   fuxi::setupTurnipWithMapsMode("nocb,hyb",false,env,fuxi::turnipProcessIsMaps(otherProc),mode);
++   assert(values.at("TU_DEBUG")=="sysmem,nocb,hyb");
++  }
++  values.clear();values["TU_DEBUG"]="custom_keep";
++  fuxi::setupMetalClient(true,"Maps",env,pref);
++  assert(values.at("TU_DEBUG")=="custom_keep");
++ }
++ unsetenv("FUXI_MTL_TEST_ADT_MAPS_TU");
++ puts("PASS: admitted-only startup, sysmem/nocb default and override, render-server/client compression policy via hooks, fuxitudebug parsing, m2v dont-care preserve setup, safe tudebug & diag flags, maps tu_debug selector & backboard small pool");
+ }
