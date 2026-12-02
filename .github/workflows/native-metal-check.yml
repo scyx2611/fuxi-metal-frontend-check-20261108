@@ -63,6 +63,8 @@ jobs:
           git -C source apply ../harness/patches/nativemetal-fuxi-0038-backboard-telemetry-split.patch
           git -C source apply --check ../harness/patches/fuxi-m2v-dont-care-preserve-setup-0042.patch
           git -C source apply ../harness/patches/fuxi-m2v-dont-care-preserve-setup-0042.patch
+          git -C source apply --check ../harness/patches/fuxi-metal-0044-safe-tudebug-and-diag.patch
+          git -C source apply ../harness/patches/fuxi-metal-0044-safe-tudebug-and-diag.patch
           cp harness/patches/nativemetal-fuxi-0004-optional-answers.patch source/tools/patches/
           cp harness/patches/nativemetal-fuxi-0005-completion-handlers.patch source/tools/patches/
           cp harness/patches/nativemetal-fuxi-0006-uchar3-constant.patch source/tools/patches/
@@ -98,6 +100,7 @@ jobs:
           cp harness/patches/nativemetal-fuxi-0037-balance-surface-import-cache-64.patch source/tools/patches/
           cp harness/patches/nativemetal-fuxi-0039-image-pool-declines-metric.patch source/tools/patches/
           cp harness/patches/nativemetal-fuxi-0033-dont-care-preserve-wiring-0042.patch source/tools/patches/
+          cp harness/patches/nativemetal-fuxi-0040-alpha-coverage-and-warn-log.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0001-copy-span.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0002-fresh-zero.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0004-surface-alias.patch source/tools/patches/

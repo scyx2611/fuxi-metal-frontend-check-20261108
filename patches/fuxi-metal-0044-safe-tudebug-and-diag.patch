@@ -1,0 +1,155 @@
+diff --git a/tools/fuxi-metal/ClientSetup.hpp b/tools/fuxi-metal/ClientSetup.hpp
+index 4ab13b1..6657be5 100644
+--- a/tools/fuxi-metal/ClientSetup.hpp
++++ b/tools/fuxi-metal/ClientSetup.hpp
+@@ -35,18 +35,52 @@ inline const char *tuDebugBootFlags() {
+  }();
+  return present?flags:nullptr;
+ }
++inline bool tuDebugHasToken(const char *flags,const char *flag) {
++ if(!flags || !*flags || !flag || !*flag)return false;
++ const size_t flen=strlen(flag);
++ for(const char *f=flags;*f;){
++  const char *stop=f;while(*stop && *stop!=',')++stop;
++  if(size_t(stop-f)==flen && !strncmp(f,flag,flen))return true;
++  f=*stop?stop+1:stop;
++ }
++ return false;
++}
++// Keep user/loader fuxitudebug= flags intact in kern.bootargs (so NativeBridgeMetalFrontend still sees `hyb`/`dcpreserve`),
++// while ensuring TU_DEBUG passed to Turnip retains `sysmem` unless `gmem`, `forcebin`, or `fuxigpugmem=1` is explicit,
++// and never runs `gmem` with concurrent resolves enabled on A740.
++inline bool resolveTurnipDebugFlags(const char *flags,bool gmemPolicy,char *out,size_t capacity) {
++ if(!flags || !*flags || !out || !capacity)return false;
++ const bool hasSysmem=tuDebugHasToken(flags,"sysmem");
++ const bool hasGmem=tuDebugHasToken(flags,"gmem");
++ const bool hasForcebin=tuDebugHasToken(flags,"forcebin");
++ const bool hasNoConcurrent=tuDebugHasToken(flags,"noconcurrentresolves");
++ const char *prefix="";
++ if(!hasSysmem && !hasGmem && !hasForcebin){
++  prefix=gmemPolicy?(hasNoConcurrent?"":"noconcurrentresolves,"):"sysmem,";
++ } else if(hasGmem && !hasSysmem && !hasNoConcurrent){
++  prefix="noconcurrentresolves,";
++ }
++ const int n=snprintf(out,capacity,"%s%s",prefix,flags);
++ return n>0 && size_t(n)<capacity;
++}
++template<class Environment> void setupTurnipWithFlags(const char *flags,bool gmemPolicy,Environment env) {
++ if(flags && *flags){
++  char resolved[192]={};
++  const char *effective=resolveTurnipDebugFlags(flags,gmemPolicy,resolved,sizeof(resolved))?resolved:flags;
++  env("TU_DEBUG",effective,0);
++  static bool told;if(!told){told=true;fprintf(stderr,"FUXI MTL: TU_DEBUG default from boot fuxitudebug=%s effective=%s\n",flags,effective);}
++  return;
++ }
++ env("TU_DEBUG",gmemPolicy?"nocb,noconcurrentresolves":"sysmem,nocb",0);
++}
+ template<class Environment> void setupTurnip(Environment env) {
+  // Preserve an explicit diagnostic override, including an empty one.
+  // fuxigpugmem=1 drops sysmem to test Turnip's tiled GMEM path; UniXNU saw
+- // GMEM hangs on A740 (metal-m9m.md), so it stays opt-in. fuxitudebug= replaces both defaults.
++ // GMEM hangs on A740 (metal-m9m.md), so it stays opt-in. fuxitudebug= replaces both defaults,
++ // guarded by resolveTurnipDebugFlags so non-mode flags like `nocb,hyb,dcpreserve` do not silently drop `sysmem`.
+  // GMEM keeps concurrent resolves off: on the Fuxi A740 with them on, bin stores overlapping the next bin left
+  // rows of recycled CoreAnimation surfaces unwritten (stale content in bands); off, the frames match sysmem.
+- if(const char *flags=tuDebugBootFlags()){
+-  env("TU_DEBUG",flags,0);
+-  static bool told;if(!told){told=true;fprintf(stderr,"FUXI MTL: TU_DEBUG default from boot fuxitudebug=%s\n",flags);}
+-  return;
+- }
+- env("TU_DEBUG",systemTranslationPolicy().gmem?"nocb,noconcurrentresolves":"sysmem,nocb",0);
++ setupTurnipWithFlags(tuDebugBootFlags(),systemTranslationPolicy().gmem,env);
+ }
+ inline void setupTurnip(){setupTurnip([](const char *key,const char *value,int overwrite){return setenv(key,value,overwrite);});}
+ 
+@@ -184,11 +218,17 @@ template<class Environment> void setupDontCarePreserve(bool admitted,const char
+   fprintf(stderr,"FUXI MTL: m2v dont_care_preserve=1 source=%s process=%s\n",source,process);
+  }
+ }
++template<class Environment> void setupDiagBootFlagsWithFlags(const char *flags,Environment env) {
++ if(!flags || !*flags)return;
++ if(tuDebugHasToken(flags,"m2vwarn"))env("FUXI_M2V_LOG_WARNINGS","1",0);
++ if(tuDebugHasToken(flags,"exactresolve"))env("FUXI_TURNIP_EXACT_COLOR_RESOLVE","1",0);
++}
+ template<class Environment,class Preference>
+ void setupMetalClient(bool admitted,const char *process,Environment env,Preference preference) {
+  if(!admitted)return;
+  setupTurnip(env);
+  setupDontCarePreserve(admitted,process,env);
++ setupDiagBootFlagsWithFlags(tuDebugBootFlags(),env);
+  if(!strcmp(process,"backboardd")){
+   env("CA_DISABLE_FRAMEBUFFER_COMPRESSION","1",1);
+   preference("CAEnableFramebufferCompression");
+diff --git a/tools/fuxi-metal/ClientSetupTests.cpp b/tools/fuxi-metal/ClientSetupTests.cpp
+index 5a8e14b..cb48b46 100644
+--- a/tools/fuxi-metal/ClientSetupTests.cpp
++++ b/tools/fuxi-metal/ClientSetupTests.cpp
+@@ -77,5 +77,27 @@ int main(){
+  fuxi::setupMetalClient(true,"com.apple.mediaserverd",env,pref);
+  assert(values.count("FUXI_M2V_DONT_CARE_PRESERVE")==0);
+  unsetenv("FUXI_MTL_TEST_BOOTARGS");
+- puts("PASS: admitted-only startup, sysmem/nocb default and override, render-server/client compression policy via hooks, fuxitudebug parsing, m2v dont-care preserve setup");
++ char resolved[192]={};
++ assert(fuxi::resolveTurnipDebugFlags("nocb,hyb,dcpreserve",false,resolved,sizeof(resolved)) && !strcmp(resolved,"sysmem,nocb,hyb,dcpreserve"));
++ assert(fuxi::resolveTurnipDebugFlags("nocb",false,resolved,sizeof(resolved)) && !strcmp(resolved,"sysmem,nocb"));
++ assert(fuxi::resolveTurnipDebugFlags("sysmem,nocb,hyb,dcpreserve",false,resolved,sizeof(resolved)) && !strcmp(resolved,"sysmem,nocb,hyb,dcpreserve"));
++ assert(fuxi::resolveTurnipDebugFlags("nocb,hyb,dcpreserve",true,resolved,sizeof(resolved)) && !strcmp(resolved,"noconcurrentresolves,nocb,hyb,dcpreserve"));
++ assert(fuxi::resolveTurnipDebugFlags("gmem,nocb,hyb",false,resolved,sizeof(resolved)) && !strcmp(resolved,"noconcurrentresolves,gmem,nocb,hyb"));
++ assert(fuxi::resolveTurnipDebugFlags("gmem,nocb,noconcurrentresolves",false,resolved,sizeof(resolved)) && !strcmp(resolved,"gmem,nocb,noconcurrentresolves"));
++ assert(fuxi::resolveTurnipDebugFlags("forcebin,nocb",false,resolved,sizeof(resolved)) && !strcmp(resolved,"forcebin,nocb"));
++ assert(!fuxi::resolveTurnipDebugFlags("",false,resolved,sizeof(resolved)));
++ assert(!fuxi::resolveTurnipDebugFlags("nocb,hyb",false,resolved,10));
++ values.clear();
++ fuxi::setupTurnipWithFlags("nocb,hyb,dcpreserve",false,env);
++ assert(values.at("TU_DEBUG")=="sysmem,nocb,hyb,dcpreserve");
++ values.clear();
++ fuxi::setupTurnipWithFlags("gmem,nocb",false,env);
++ assert(values.at("TU_DEBUG")=="noconcurrentresolves,gmem,nocb");
++ values.clear();
++ fuxi::setupDiagBootFlagsWithFlags("sysmem,nocb,hyb,m2vwarn,exactresolve",env);
++ assert(values.at("FUXI_M2V_LOG_WARNINGS")=="1" && values.at("FUXI_TURNIP_EXACT_COLOR_RESOLVE")=="1");
++ values["FUXI_M2V_LOG_WARNINGS"]="0";
++ fuxi::setupDiagBootFlagsWithFlags("m2vwarn,exactresolve",env);
++ assert(values.at("FUXI_M2V_LOG_WARNINGS")=="0");
++ puts("PASS: admitted-only startup, sysmem/nocb default and override, render-server/client compression policy via hooks, fuxitudebug parsing, m2v dont-care preserve setup, safe tudebug & diag flags");
+ }
+diff --git a/tools/fuxi-metal/TranslationPolicy.hpp b/tools/fuxi-metal/TranslationPolicy.hpp
+index 832fbc7..c05df19 100644
+--- a/tools/fuxi-metal/TranslationPolicy.hpp
++++ b/tools/fuxi-metal/TranslationPolicy.hpp
+@@ -34,14 +34,15 @@ inline bool earlyScheduledWait(const TranslationPolicy &p,bool scanout,bool quie
+ // fmtl=<hex> on the boot line sets FUXI_MTL_* switches, so trying one needs no root write. A variable already set wins.
+ // Bit i sets bits[i]: 0 ORDER_FETCH_ONLY, 1 NOFETCH_RP, 2 OCCLUDE, 3 DRAW_AREA, 4 EARLY_RELEASE, 5 SAMPLE_SHADOW, 6/7 SPIRV_UNROLL=1/2, 8/9/10 HALF_ROUND=1/2/3,
+ // 11/12 SUBMIT_LEAN=1/2, 13 SPLIT_SUBMIT, 14 FETCH_SPLIT, 15 BUFFER_CACHED, 16 GPU_PASS_TIMES, 17 GPU_DRAW_TIMES, 18 RT_SHADOW, 19 RT_SHADOW_REUSE, 20 RT_RENAME,
+-// 21 RT_SHADOW_MB=128, 22 LATE_FRAMES (400000), 23 DESC_REUSE (800000), 24 BIND_SKIP (1000000).
++// 21 RT_SHADOW_MB=128, 22 LATE_FRAMES (400000), 23 DESC_REUSE (800000), 24 BIND_SKIP (1000000),
++// 25 FUXI_M2V_LOG_WARNINGS (2000000), 26 FUXI_TURNIP_EXACT_COLOR_RESOLVE (4000000).
+ // Several fmtl= tokens OR together (a test appends its bits to the base mask); before 4 Nov only the first counted, so a second token was ignored.
+ inline void applyBootOptions(const char *args) {
+  static const struct {const char *name,*value;} bits[]={{"FUXI_MTL_ORDER_FETCH_ONLY","1"},{"FUXI_MTL_NOFETCH_RP","1"},{"FUXI_MTL_OCCLUDE","1"},{"FUXI_MTL_DRAW_AREA","1"},
+   {"FUXI_MTL_EARLY_RELEASE","1"},{"FUXI_MTL_SAMPLE_SHADOW","1"},{"FUXI_MTL_SPIRV_UNROLL","1"},{"FUXI_MTL_SPIRV_UNROLL","2"},{"FUXI_MTL_HALF_ROUND","1"},{"FUXI_MTL_HALF_ROUND","2"},
+   {"FUXI_MTL_HALF_ROUND","3"},{"FUXI_MTL_SUBMIT_LEAN","1"},{"FUXI_MTL_SUBMIT_LEAN","2"},{"FUXI_MTL_SPLIT_SUBMIT","1"},{"FUXI_MTL_FETCH_SPLIT","1"},{"FUXI_MTL_BUFFER_CACHED","1"},
+   {"FUXI_MTL_GPU_PASS_TIMES","1"},{"FUXI_MTL_GPU_DRAW_TIMES","1"},{"FUXI_MTL_RT_SHADOW","1"},{"FUXI_MTL_RT_SHADOW_REUSE","1"},{"FUXI_MTL_RT_RENAME","1"},{"FUXI_MTL_RT_SHADOW_MB","128"},
+-  {"FUXI_MTL_LATE_FRAMES","1"},{"FUXI_MTL_DESC_REUSE","1"},{"FUXI_MTL_BIND_SKIP","1"}};
++  {"FUXI_MTL_LATE_FRAMES","1"},{"FUXI_MTL_DESC_REUSE","1"},{"FUXI_MTL_BIND_SKIP","1"},{"FUXI_M2V_LOG_WARNINGS","1"},{"FUXI_TURNIP_EXACT_COLOR_RESOLVE","1"}};
+  unsigned long mask=0;unsigned tokens=0;
+  for(const char *p=args;*p;){
+   p+=strspn(p," \t\r\n");size_t n=strcspn(p," \t\r\n");
+diff --git a/tools/fuxi-metal/TranslationPolicyTests.cpp b/tools/fuxi-metal/TranslationPolicyTests.cpp
+index 38989bc..c61099d 100644
+--- a/tools/fuxi-metal/TranslationPolicyTests.cpp
++++ b/tools/fuxi-metal/TranslationPolicyTests.cpp
+@@ -45,5 +45,12 @@ int main(int argc,char **argv){
+   assert(!check(std::string(key)+"=1 "+key+"=1"));assert(!check(std::string(key)+"=1 "+key+"=0"));
+   assert(!check(std::string("prefix")+key+"=1"));
+  }
+- puts("PASS: translation defaults, exact tokens, duplicate/malformed settings fail closed");
++ unsetenv("FUXI_M2V_LOG_WARNINGS");
++ unsetenv("FUXI_TURNIP_EXACT_COLOR_RESOLVE");
++ applyBootOptions("fmtl=2000000 fmtl=4000000");
++ assert(getenv("FUXI_M2V_LOG_WARNINGS") && !strcmp(getenv("FUXI_M2V_LOG_WARNINGS"),"1"));
++ assert(getenv("FUXI_TURNIP_EXACT_COLOR_RESOLVE") && !strcmp(getenv("FUXI_TURNIP_EXACT_COLOR_RESOLVE"),"1"));
++ unsetenv("FUXI_M2V_LOG_WARNINGS");
++ unsetenv("FUXI_TURNIP_EXACT_COLOR_RESOLVE");
++ puts("PASS: translation defaults, exact tokens, duplicate/malformed settings fail closed, fmtl diag bits");
+ }
