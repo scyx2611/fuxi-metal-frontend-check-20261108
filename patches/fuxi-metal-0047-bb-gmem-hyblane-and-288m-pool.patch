@@ -1,14 +1,18 @@
 diff --git a/tools/fuxi-metal/ClientSetup.hpp b/tools/fuxi-metal/ClientSetup.hpp
-index 9611fac..2018c10 100644
+index 9611fac..3b63119 100644
 --- a/tools/fuxi-metal/ClientSetup.hpp
 +++ b/tools/fuxi-metal/ClientSetup.hpp
-@@ -127,15 +127,25 @@ inline uint32_t systemAdtMapsTuMode() {
+@@ -127,15 +127,29 @@ inline uint32_t systemAdtMapsTuMode() {
   uint32_t v=0;
   return readChosenAdtU32("fuxi,maps-tu","FUXI_MTL_TEST_ADT_MAPS_TU",3,v)?v:0u;
  }
 +inline bool systemAdtBbGmem() {
 + uint32_t v=0;
 + return readChosenAdtU32("fuxi,bb-gmem","FUXI_MTL_TEST_ADT_BB_GMEM",1,v) && v==1;
++}
++inline bool systemAdtM2vPoolZero() {
++ uint32_t v=0;
++ return readChosenAdtU32("fuxi,m2v-pool-zero","FUXI_MTL_TEST_ADT_POOL_ZERO",1,v) && v==1;
 +}
  // Keep user/loader fuxitudebug= flags intact in kern.bootargs (so NativeBridgeMetalFrontend still sees `hyb`/`dcpreserve`),
  // while ensuring TU_DEBUG passed to Turnip retains `sysmem` unless `gmem`, `forcebin`, or `fuxigpugmem=1` is explicit,
@@ -29,7 +33,7 @@ index 9611fac..2018c10 100644
  inline bool turnipProcessNeedsFlushAll(const char *process) {
   return turnipProcessIsMaps(process);
  }
-@@ -157,7 +167,7 @@ inline const char *mapsTuModeName(uint32_t mode) {
+@@ -157,7 +171,7 @@ inline const char *mapsTuModeName(uint32_t mode) {
    default: return "flushall";
   }
  }
@@ -38,7 +42,7 @@ index 9611fac..2018c10 100644
   if(!flags || !*flags || !out || !capacity)return false;
   const bool hasSysmem=tuDebugHasToken(flags,"sysmem");
   const bool hasGmem=tuDebugHasToken(flags,"gmem");
-@@ -165,8 +175,8 @@ inline bool resolveTurnipDebugFlagsForToken(const char *flags,bool gmemPolicy,ch
+@@ -165,8 +179,8 @@ inline bool resolveTurnipDebugFlagsForToken(const char *flags,bool gmemPolicy,ch
   const bool hasNoConcurrent=tuDebugHasToken(flags,"noconcurrentresolves");
   const char *prefix="";
   if(!hasSysmem && !hasGmem && !hasForcebin){
@@ -49,7 +53,7 @@ index 9611fac..2018c10 100644
    prefix="noconcurrentresolves,";
   }
   const bool addToken=(extraToken && *extraToken && !tuDebugHasToken(flags,extraToken));
-@@ -175,23 +185,34 @@ inline bool resolveTurnipDebugFlagsForToken(const char *flags,bool gmemPolicy,ch
+@@ -175,23 +189,34 @@ inline bool resolveTurnipDebugFlagsForToken(const char *flags,bool gmemPolicy,ch
    : snprintf(out,capacity,"%s%s",prefix,flags);
   return n>0 && size_t(n)<capacity;
  }
@@ -87,7 +91,7 @@ index 9611fac..2018c10 100644
  template<class Environment> void setupTurnipWithFlags(const char *flags,bool gmemPolicy,Environment env,bool flushAll=false) {
   setupTurnipWithMapsMode(flags,gmemPolicy,env,flushAll,0u);
  }
-@@ -200,13 +221,15 @@ template<class Environment> void setupTurnip(Environment env,const char *process
+@@ -200,13 +225,15 @@ template<class Environment> void setupTurnip(Environment env,const char *process
   // fuxigpugmem=1 drops sysmem to test Turnip's tiled GMEM path; UniXNU saw
   // GMEM hangs on A740 (metal-m9m.md), so it stays opt-in. fuxitudebug= replaces both defaults,
   // guarded by resolveTurnipDebugFlags so non-mode flags like `nocb,hyb,dcpreserve` do not silently drop `sysmem`.
@@ -107,11 +111,15 @@ index 9611fac..2018c10 100644
  }
  template<class Environment> void setupTurnip(Environment env){setupTurnip(env,nullptr);}
  inline void setupTurnip(){setupTurnip([](const char *key,const char *value,int overwrite){return setenv(key,value,overwrite);});}
-@@ -289,14 +312,15 @@ template<class Environment,class Preference>
+@@ -289,14 +316,19 @@ template<class Environment,class Preference>
  void setupMetalClient(bool admitted,const char *process,Environment env,Preference preference) {
   if(!admitted)return;
   setupTurnip(env,process);
 + env("FUXI_M2V_HYB_LANE","1",0);
++ if(systemAdtM2vPoolZero()){
++  env("FUXI_M2V_POOL_ZERO_ON_HIT","1",0);
++  fprintf(stderr,"FUXI MTL: m2v pool_zero_on_hit=1 source=adt process=%s\n",process);
++ }
   setupDontCarePreserve(admitted,process,env);
   setupDiagBootFlagsWithFlags(tuDebugBootFlags(),env);
   if(!strcmp(process,"backboardd")){
@@ -128,7 +136,7 @@ index 9611fac..2018c10 100644
    preference("CAEnableDeepFramebuffer");
   }
 diff --git a/tools/fuxi-metal/ClientSetupTests.cpp b/tools/fuxi-metal/ClientSetupTests.cpp
-index 082a1b4..4b3a60f 100644
+index 082a1b4..be54d0c 100644
 --- a/tools/fuxi-metal/ClientSetupTests.cpp
 +++ b/tools/fuxi-metal/ClientSetupTests.cpp
 @@ -12,7 +12,7 @@ int main(){
@@ -152,7 +160,7 @@ index 082a1b4..4b3a60f 100644
   values.clear();preferences.clear();
   values["FUXI_M2V_IMAGE_POOL_MB"]="128";
   values["FUXI_M2V_IMAGE_POOL_IMAGES"]="256";
-@@ -199,5 +200,47 @@ int main(){
+@@ -199,5 +200,62 @@ int main(){
    assert(values.at("TU_DEBUG")=="custom_keep");
   }
   unsetenv("FUXI_MTL_TEST_ADT_MAPS_TU");
@@ -197,7 +205,22 @@ index 082a1b4..4b3a60f 100644
 + values.clear();values["FUXI_M2V_HYB_LANE"]="0";
 + fuxi::setupMetalClient(true,"backboardd",env,pref);
 + assert(values.at("FUXI_M2V_HYB_LANE")=="0");
++ unsetenv("FUXI_MTL_TEST_ADT_POOL_ZERO");
++ assert(!fuxi::systemAdtM2vPoolZero());
++ setenv("FUXI_MTL_TEST_ADT_POOL_ZERO","0",1);assert(!fuxi::systemAdtM2vPoolZero());
++ values.clear();
++ fuxi::setupMetalClient(true,"backboardd",env,pref);
++ assert(values.count("FUXI_M2V_POOL_ZERO_ON_HIT")==0);
++ setenv("FUXI_MTL_TEST_ADT_POOL_ZERO","2",1);assert(!fuxi::systemAdtM2vPoolZero());
++ setenv("FUXI_MTL_TEST_ADT_POOL_ZERO","1",1);assert(fuxi::systemAdtM2vPoolZero());
++ values.clear();
++ fuxi::setupMetalClient(true,"backboardd",env,pref);
++ assert(values.at("FUXI_M2V_POOL_ZERO_ON_HIT")=="1");
++ values.clear();values["FUXI_M2V_POOL_ZERO_ON_HIT"]="0";
++ fuxi::setupMetalClient(true,"backboardd",env,pref);
++ assert(values.at("FUXI_M2V_POOL_ZERO_ON_HIT")=="0");
++ unsetenv("FUXI_MTL_TEST_ADT_POOL_ZERO");
 + unsetenv("FUXI_MTL_TEST_ADT_MAPS_TU");
 + unsetenv("FUXI_MTL_TEST_ADT_BB_GMEM");
-+ puts("PASS: admitted-only startup, sysmem/nocb default and override, render-server/client compression policy via hooks, fuxitudebug parsing, m2v dont-care preserve setup, safe tudebug & diag flags, maps tu_debug selector, backboard 288m pool & gmem/hyb_lane");
++ puts("PASS: admitted-only startup, sysmem/nocb default and override, render-server/client compression policy via hooks, fuxitudebug parsing, m2v dont-care preserve setup, safe tudebug & diag flags, maps tu_debug selector, backboard 288m pool & gmem/hyb_lane/pool_zero");
  }

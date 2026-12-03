@@ -664,10 +664,10 @@ index f9a7379..193086e 100644
 +    assert_eq!(pool.stats(), (0, 0));
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/texture.rs b/crates/metal2vulkan-runtime/src/tests/texture.rs
-index 5ebb31f..de25e7c 100644
+index 5ebb31f..053706c 100644
 --- a/crates/metal2vulkan-runtime/src/tests/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/texture.rs
-@@ -153,3 +153,70 @@ fn zero_copies_cover_every_texel_once_in_bands() {
+@@ -153,3 +153,143 @@ fn zero_copies_cover_every_texel_once_in_bands() {
      assert_eq!(copies.len(), 6);
      assert!(copies.iter().all(|c| c.size[1] == 1));
  }
@@ -738,11 +738,84 @@ index 5ebb31f..de25e7c 100644
 +        vk::ExternalMemoryFeatureFlags::IMPORTABLE.as_raw()
 +    );
 +}
++
++#[test]
++fn image_limits_cache_mutex_miss_insert_hit_does_not_deadlock() {
++    use super::super::texture::{ImageLimitsCache, ImageLimitsKey};
++    use std::sync::Mutex;
++
++    let cache = Mutex::new(ImageLimitsCache::default());
++    let info_a = vk::ImageCreateInfo::default()
++        .image_type(vk::ImageType::TYPE_2D)
++        .format(vk::Format::B8G8R8A8_UNORM)
++        .tiling(vk::ImageTiling::OPTIMAL)
++        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::HOST_TRANSFER_EXT)
++        .extent(vk::Extent3D { width: 1125, height: 2500, depth: 1 });
++    let info_b = info_a.extent(vk::Extent3D { width: 640, height: 480, depth: 1 });
++    let view_fmts = [vk::Format::B8G8R8A8_SRGB];
++    let props = vk::ImageFormatProperties {
++        max_extent: vk::Extent3D { width: 16384, height: 16384, depth: 1 },
++        max_mip_levels: 15,
++        max_array_layers: 2048,
++        sample_counts: vk::SampleCountFlags::TYPE_1,
++        max_resource_size: 1 << 32,
++    };
++
++    let mut host_queries = 0usize;
++    let first_host = ImageLimitsCache::get_or_populate_host(
++        &cache,
++        ImageLimitsKey::of(&info_a, &view_fmts),
++        || -> Result<_, ()> {
++            host_queries += 1;
++            Ok((props, vk::ExternalMemoryFeatureFlags::IMPORTABLE, true))
++        },
++    )
++    .unwrap();
++    assert!(first_host.2);
++    assert_eq!(host_queries, 1);
++
++    let second_host = ImageLimitsCache::get_or_populate_host(
++        &cache,
++        ImageLimitsKey::of(&info_b, &view_fmts),
++        || -> Result<_, ()> {
++            host_queries += 1;
++            Ok((props, vk::ExternalMemoryFeatureFlags::IMPORTABLE, true))
++        },
++    )
++    .unwrap();
++    assert_eq!(second_host.0.max_extent.width, 16384);
++    assert_eq!(host_queries, 1);
++
++    let mut optimal_queries = 0usize;
++    let first_opt = ImageLimitsCache::get_or_populate_optimal(
++        &cache,
++        ImageLimitsKey::of(&info_a, &view_fmts),
++        || -> Result<_, ()> {
++            optimal_queries += 1;
++            Ok(props)
++        },
++    )
++    .unwrap();
++    assert_eq!(first_opt.max_mip_levels, 15);
++    assert_eq!(optimal_queries, 1);
++
++    let second_opt = ImageLimitsCache::get_or_populate_optimal(
++        &cache,
++        ImageLimitsKey::of(&info_b, &view_fmts),
++        || -> Result<_, ()> {
++            optimal_queries += 1;
++            Ok(props)
++        },
++    )
++    .unwrap();
++    assert_eq!(second_opt.max_mip_levels, 15);
++    assert_eq!(optimal_queries, 1);
++}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 4c8b3c0..bd2c708 100644
+index 4c8b3c0..c4d2b10 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -213,6 +213,73 @@ pub(super) struct TextureState {
+@@ -213,6 +213,107 @@ pub(super) struct TextureState {
      pub(super) first_moves: first_move::FirstMoves,
      /// The decoded twins' CPU decodes and the thread that runs them (`texture/twin_decode.rs`).
      pub(super) twin_decodes: twin_decode::TwinDecodes,
@@ -809,6 +882,40 @@ index 4c8b3c0..bd2c708 100644
 +        self.host.entry(key).or_insert(entry);
 +    }
 +
++    /// Look up optimal image limits under `cache`, releasing the `MutexGuard` before invoking
++    /// `query` on a miss so re-acquiring `cache` to insert never self-deadlocks in Rust 2021.
++    pub(super) fn get_or_populate_optimal<E>(
++        cache: &Mutex<Self>,
++        key: ImageLimitsKey,
++        query: impl FnOnce() -> Result<vk::ImageFormatProperties, E>,
++    ) -> Result<vk::ImageFormatProperties, E> {
++        let cached = lock(cache).get_optimal(&key);
++        if let Some(props) = cached {
++            return Ok(props);
++        }
++        let props = query()?;
++        lock(cache).insert_optimal(key, props);
++        Ok(props)
++    }
++
++    /// Look up host-allocation image limits under `cache`, releasing the `MutexGuard` before
++    /// invoking `query` on a miss so re-acquiring `cache` to insert never self-deadlocks in Rust 2021.
++    pub(super) fn get_or_populate_host<E>(
++        cache: &Mutex<Self>,
++        key: ImageLimitsKey,
++        query: impl FnOnce() -> Result<(vk::ImageFormatProperties, vk::ExternalMemoryFeatureFlags, bool), E>,
++    ) -> Result<(vk::ImageFormatProperties, vk::ExternalMemoryFeatureFlags, bool), E> {
++        let cached = lock(cache).get_host(&key);
++        match cached {
++            Some(entry) => Ok(entry),
++            None => {
++                let entry = query()?;
++                lock(cache).insert_host(key, entry);
++                Ok(entry)
++            }
++        }
++    }
++
 +    #[cfg(test)]
 +    pub(super) fn cached_optimal_len(&self) -> usize {
 +        self.optimal.len()
@@ -816,7 +923,7 @@ index 4c8b3c0..bd2c708 100644
  }
  
  impl TextureState {
-@@ -244,6 +311,7 @@ impl TextureState {
+@@ -244,6 +345,7 @@ impl TextureState {
              storage_forms: storage_form::StorageForms::default(),
              first_moves: first_move::FirstMoves::default(),
              twin_decodes: twin_decode::TwinDecodes::default(),
@@ -824,7 +931,7 @@ index 4c8b3c0..bd2c708 100644
          }
      }
  
-@@ -2238,13 +2306,17 @@ impl Device {
+@@ -2238,96 +2340,114 @@ impl Device {
      }
  
      /// The device's limits for an image of `info`, viewed as `view_formats`: all 0 where it
@@ -836,30 +943,68 @@ index 4c8b3c0..bd2c708 100644
          view_formats: &[vk::Format],
      ) -> Result<vk::ImageFormatProperties, Error> {
          let shared = self.shared();
-+        let key = ImageLimitsKey::of(info, view_formats);
-+        if let Some(cached) = lock(&shared.textures.image_limits_cache).get_optimal(&key) {
-+            return Ok(cached);
-+        }
-         let mut query_list = vk::ImageFormatListCreateInfo::default().view_formats(view_formats);
-         let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
-             .format(info.format)
-@@ -2268,66 +2340,83 @@ impl Device {
-                     &mut properties,
-                 )
-         };
+-        let mut query_list = vk::ImageFormatListCreateInfo::default().view_formats(view_formats);
+-        let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
+-            .format(info.format)
+-            .ty(info.image_type)
+-            .tiling(info.tiling)
+-            .usage(info.usage)
+-            .flags(info.flags);
+-        if !view_formats.is_empty() {
+-            query = query.push_next(&mut query_list);
+-        }
+-        let mut properties = vk::ImageFormatProperties2::default();
+-        // SAFETY: the physical device is the instance's, at Vulkan 1.2 or later; `query` and its
+-        // chain live for the call.
+-        let queried = unsafe {
+-            shared
+-                .instance
+-                .raw
+-                .get_physical_device_image_format_properties2(
+-                    shared.physical,
+-                    &query,
+-                    &mut properties,
+-                )
+-        };
 -        match queried {
 -            Ok(()) => Ok(properties.image_format_properties),
-+        let result = match queried {
-+            Ok(()) => properties.image_format_properties,
-             // The combination is unsupported: every limit is 0, as the query reports it.
+-            // The combination is unsupported: every limit is 0, as the query reports it.
 -            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(vk::ImageFormatProperties::default()),
 -            Err(error) => Err(vulkan(error)),
 -        }
-+            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => vk::ImageFormatProperties::default(),
-+            Err(error) => return Err(vulkan(error)),
-+        };
-+        lock(&shared.textures.image_limits_cache).insert_optimal(key, result);
-+        Ok(result)
++        let key = ImageLimitsKey::of(info, view_formats);
++        ImageLimitsCache::get_or_populate_optimal(&shared.textures.image_limits_cache, key, || {
++            let mut query_list =
++                vk::ImageFormatListCreateInfo::default().view_formats(view_formats);
++            let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
++                .format(info.format)
++                .ty(info.image_type)
++                .tiling(info.tiling)
++                .usage(info.usage)
++                .flags(info.flags);
++            if !view_formats.is_empty() {
++                query = query.push_next(&mut query_list);
++            }
++            let mut properties = vk::ImageFormatProperties2::default();
++            // SAFETY: the physical device is the instance's, at Vulkan 1.2 or later; `query` and its
++            // chain live for the call.
++            let queried = unsafe {
++                shared
++                    .instance
++                    .raw
++                    .get_physical_device_image_format_properties2(
++                        shared.physical,
++                        &query,
++                        &mut properties,
++                    )
++            };
++            match queried {
++                Ok(()) => Ok(properties.image_format_properties),
++                // The combination is unsupported: every limit is 0, as the query reports it.
++                Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(vk::ImageFormatProperties::default()),
++                Err(error) => Err(vulkan(error)),
++            }
++        })
      }
  
      /// The device's limits for an image of `info` (with `view_formats`) made for host
@@ -910,10 +1055,10 @@ index 4c8b3c0..bd2c708 100644
 -                    true => Ok(Ok(limits)),
 -                    false => Ok(Err(LinearRefusal::NotImportable(features))),
 +        let key = ImageLimitsKey::of(info, view_formats);
-+        let (limits, features, supported) =
-+            if let Some(cached) = lock(&shared.textures.image_limits_cache).get_host(&key) {
-+                cached
-+            } else {
++        let (limits, features, supported) = ImageLimitsCache::get_or_populate_host(
++            &shared.textures.image_limits_cache,
++            key,
++            || {
 +                let mut query_list =
 +                    vk::ImageFormatListCreateInfo::default().view_formats(view_formats);
 +                let mut host = vk::PhysicalDeviceExternalImageFormatInfo::default()
@@ -947,22 +1092,21 @@ index 4c8b3c0..bd2c708 100644
 +                            &mut properties,
 +                        )
 +                };
-+                let entry = match queried {
-+                    Ok(()) => (
++                match queried {
++                    Ok(()) => Ok((
 +                        properties.image_format_properties,
 +                        external.external_memory_properties.external_memory_features,
 +                        true,
-+                    ),
-+                    Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => (
++                    )),
++                    Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok((
 +                        vk::ImageFormatProperties::default(),
 +                        vk::ExternalMemoryFeatureFlags::empty(),
 +                        false,
-+                    ),
-+                    Err(error) => return Err(vulkan(error)),
-+                };
-+                lock(&shared.textures.image_limits_cache).insert_host(key, entry);
-+                entry
-+            };
++                    )),
++                    Err(error) => Err(vulkan(error)),
++                }
++            },
++        )?;
 +        if !supported {
 +            return Ok(Err(LinearRefusal::Need(LinearNeed::Image)));
 +        }
@@ -974,7 +1118,7 @@ index 4c8b3c0..bd2c708 100644
          }
      }
  
-@@ -3474,6 +3563,25 @@ impl Device {
+@@ -3474,6 +3594,25 @@ impl Device {
          self.new_image_starting_impl(plan, layout, descriptor, identity, start, owner, false)
      }
  
@@ -1000,7 +1144,7 @@ index 4c8b3c0..bd2c708 100644
      fn new_image_starting_impl(
          &self,
          plan: ImagePlan,
-@@ -3520,63 +3628,79 @@ impl Device {
+@@ -3520,63 +3659,79 @@ impl Device {
              let (hit, expired) = shared.image_pool.take(&key);
              image_pool::destroy_entries(shared.vk(), &shared.memory, expired);
              if let Some(entry) = hit {
@@ -1124,7 +1268,7 @@ index 4c8b3c0..bd2c708 100644
              let units = copy_units(plan.format, plan.pixel_format);
              let volume = layout.texture_type == TextureType::Type3D;
              Some(zero_copies(
-@@ -3617,11 +3741,21 @@ impl Device {
+@@ -3617,11 +3772,21 @@ impl Device {
              staging_copies,
              objects: ObjectsToken::default(),
          };
@@ -1147,7 +1291,7 @@ index 4c8b3c0..bd2c708 100644
          // Dropping `image` on failure releases everything above.
          if let (true, Some((length, copies)), Some(functions)) =
              (host_copies, &zero, self.shared().host_copies.as_ref())
-@@ -3687,6 +3821,15 @@ impl Device {
+@@ -3687,6 +3852,15 @@ impl Device {
              }
              return Ok(image);
          }
@@ -1163,7 +1307,7 @@ index 4c8b3c0..bd2c708 100644
          // Its zeros are a staging buffer's, which nothing else uses: the device's own zeros are
          // exclusive to its families. Dropping `image` on failure releases everything above.
          if let (true, Some((length, copies))) = (staging_copies, &zero) {
-@@ -3715,20 +3858,20 @@ impl Device {
+@@ -3715,20 +3889,20 @@ impl Device {
              }
              false => None,
          };
