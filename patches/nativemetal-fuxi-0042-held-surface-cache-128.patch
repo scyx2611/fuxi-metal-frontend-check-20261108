@@ -1,0 +1,13 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 5170b2b..999735a 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -695,7 +695,7 @@ struct HeldImport {
+  std::list<HeldImportKey>::iterator lruIt;
+ };
+ static constexpr size_t kMaxHeldImports = 64;
+-static constexpr size_t kMaxHeldSurfaceTextures = 64;
++static constexpr size_t kMaxHeldSurfaceTextures = 128;
+ static constexpr size_t kMaxHeldImportBytes = 128ULL << 20;
+ struct SurfaceTextureKey {
+  uint64_t surfaceId,address,surfaceBytes,plane,offset,rowBytes;

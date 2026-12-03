@@ -71,6 +71,8 @@ jobs:
           git -C source apply ../harness/patches/fuxi-metal-0046-bb-smallpool-and-maps-tu-select.patch
           git -C source apply --check ../harness/patches/fuxi-metal-0047-bb-gmem-hyblane-and-288m-pool.patch
           git -C source apply ../harness/patches/fuxi-metal-0047-bb-gmem-hyblane-and-288m-pool.patch
+          git -C source apply --check ../harness/patches/fuxi-metal-0048-maps-gmem-syncpass-and-384m-pool.patch
+          git -C source apply ../harness/patches/fuxi-metal-0048-maps-gmem-syncpass-and-384m-pool.patch
           cp harness/patches/nativemetal-fuxi-0004-optional-answers.patch source/tools/patches/
           cp harness/patches/nativemetal-fuxi-0005-completion-handlers.patch source/tools/patches/
           cp harness/patches/nativemetal-fuxi-0006-uchar3-constant.patch source/tools/patches/
@@ -108,6 +110,7 @@ jobs:
           cp harness/patches/nativemetal-fuxi-0033-dont-care-preserve-wiring-0042.patch source/tools/patches/
           cp harness/patches/nativemetal-fuxi-0040-alpha-coverage-and-warn-log.patch source/tools/patches/
           cp harness/patches/nativemetal-fuxi-0041-noop-cb-and-librarykind-guard.patch source/tools/patches/
+          cp harness/patches/nativemetal-fuxi-0042-held-surface-cache-128.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0001-copy-span.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0002-fresh-zero.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0004-surface-alias.patch source/tools/patches/
@@ -145,6 +148,7 @@ jobs:
           cp harness/patches/metal2vulkan-fuxi-0039-backboard-pool-budget-env.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0040-small-pool-budget-env.patch source/tools/patches/
           cp harness/patches/metal2vulkan-fuxi-0041-pool-o1-lru-skipzero-limitscache-hyblane.patch source/tools/patches/
+          cp harness/patches/metal2vulkan-fuxi-0042-pool-and-bind-scratch.patch source/tools/patches/
           (cd nativemetal-cache && shasum -a 256 -c SHA256SUMS)
           mkdir -p source/deps/ci-downloads
           cp nativemetal-cache/nativemetal-a96feceda55e8fed1e20c0a2998736cef7aab006-source-v1.tar.gz source/deps/ci-downloads/

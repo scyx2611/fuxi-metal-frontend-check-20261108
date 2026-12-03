@@ -1,0 +1,170 @@
+diff --git a/tools/fuxi-metal/ClientSetup.hpp b/tools/fuxi-metal/ClientSetup.hpp
+index 3b63119..ac0f7dc 100644
+--- a/tools/fuxi-metal/ClientSetup.hpp
++++ b/tools/fuxi-metal/ClientSetup.hpp
+@@ -125,7 +125,7 @@ inline bool systemAdtM2vDcp(bool &outValue) {
+ }
+ inline uint32_t systemAdtMapsTuMode() {
+  uint32_t v=0;
+- return readChosenAdtU32("fuxi,maps-tu","FUXI_MTL_TEST_ADT_MAPS_TU",3,v)?v:0u;
++ return readChosenAdtU32("fuxi,maps-tu","FUXI_MTL_TEST_ADT_MAPS_TU",6,v)?v:0u;
+ }
+ inline bool systemAdtBbGmem() {
+  uint32_t v=0;
+@@ -159,6 +159,9 @@ inline const char *mapsTuModeExtraToken(uint32_t mode) {
+   case 1: return "syncdraw";
+   case 2: return "rast_order";
+   case 3: return "";
++  case 4: return "";
++  case 5: return "";
++  case 6: return "syncpass";
+   default: return "flushall";
+  }
+ }
+@@ -168,10 +171,13 @@ inline const char *mapsTuModeName(uint32_t mode) {
+   case 1: return "syncdraw";
+   case 2: return "rast_order";
+   case 3: return "pure";
++  case 4: return "gmem";
++  case 5: return "gmem-ncr";
++  case 6: return "syncpass";
+   default: return "flushall";
+  }
+ }
+-inline bool resolveTurnipDebugFlagsEx(const char *flags,bool gmemPolicy,bool bbGmemConcurrent,char *out,size_t capacity,const char *extraToken) {
++inline bool resolveTurnipDebugFlagsPolicy(const char *flags,bool gmemPolicy,bool gmemConcurrent,bool forceGmem,char *out,size_t capacity,const char *extraToken) {
+  if(!flags || !*flags || !out || !capacity)return false;
+  const bool hasSysmem=tuDebugHasToken(flags,"sysmem");
+  const bool hasGmem=tuDebugHasToken(flags,"gmem");
+@@ -179,8 +185,8 @@ inline bool resolveTurnipDebugFlagsEx(const char *flags,bool gmemPolicy,bool bbG
+  const bool hasNoConcurrent=tuDebugHasToken(flags,"noconcurrentresolves");
+  const char *prefix="";
+  if(!hasSysmem && !hasGmem && !hasForcebin){
+-  prefix=bbGmemConcurrent?"gmem,":(gmemPolicy?(hasNoConcurrent?"":"noconcurrentresolves,"):"sysmem,");
+- } else if(hasGmem && !hasSysmem && !hasNoConcurrent && !bbGmemConcurrent){
++  prefix=gmemConcurrent?"gmem,":(forceGmem?(hasNoConcurrent?"gmem,":"gmem,noconcurrentresolves,"):(gmemPolicy?(hasNoConcurrent?"":"noconcurrentresolves,"):"sysmem,"));
++ } else if(hasGmem && !hasSysmem && !hasNoConcurrent && !gmemConcurrent){
+   prefix="noconcurrentresolves,";
+  }
+  const bool addToken=(extraToken && *extraToken && !tuDebugHasToken(flags,extraToken));
+@@ -189,6 +195,9 @@ inline bool resolveTurnipDebugFlagsEx(const char *flags,bool gmemPolicy,bool bbG
+   : snprintf(out,capacity,"%s%s",prefix,flags);
+  return n>0 && size_t(n)<capacity;
+ }
++inline bool resolveTurnipDebugFlagsEx(const char *flags,bool gmemPolicy,bool bbGmemConcurrent,char *out,size_t capacity,const char *extraToken) {
++ return resolveTurnipDebugFlagsPolicy(flags,gmemPolicy,bbGmemConcurrent,false,out,capacity,extraToken);
++}
+ inline bool resolveTurnipDebugFlagsForToken(const char *flags,bool gmemPolicy,char *out,size_t capacity,const char *extraToken) {
+  return resolveTurnipDebugFlagsEx(flags,gmemPolicy,false,out,capacity,extraToken);
+ }
+@@ -198,10 +207,13 @@ inline bool resolveTurnipDebugFlags(const char *flags,bool gmemPolicy,char *out,
+ template<class Environment>
+ void setupTurnipWithProcessMode(const char *flags,bool gmemPolicy,Environment env,bool isMaps,uint32_t mapsMode,bool bbGmem) {
+  const bool bbGmemConcurrent=(bbGmem && !isMaps);
+- const char *base=(flags && *flags)?flags:(bbGmemConcurrent?"gmem,nocb":(gmemPolicy?"nocb,noconcurrentresolves":"sysmem,nocb"));
++ const bool mapsGmem=(isMaps && (mapsMode==4u || mapsMode==5u));
++ const bool gmemConcurrent=bbGmemConcurrent || (isMaps && mapsMode==4u);
++ const bool effectiveGmem=gmemPolicy || mapsGmem;
++ const char *base=(flags && *flags)?flags:(gmemConcurrent?"gmem,nocb":(mapsGmem?"gmem,nocb,noconcurrentresolves":(effectiveGmem?"nocb,noconcurrentresolves":"sysmem,nocb")));
+  const char *extra=isMaps?mapsTuModeExtraToken(mapsMode):nullptr;
+  char resolved[192]={};
+- const char *effective=resolveTurnipDebugFlagsEx(base,gmemPolicy,bbGmemConcurrent,resolved,sizeof(resolved),extra)?resolved:base;
++ const char *effective=resolveTurnipDebugFlagsPolicy(base,effectiveGmem,gmemConcurrent,mapsGmem,resolved,sizeof(resolved),extra)?resolved:base;
+  env("TU_DEBUG",effective,0);
+  if(isMaps){
+   static bool toldMaps;if(!toldMaps){toldMaps=true;fprintf(stderr,"FUXI MTL: TU_DEBUG maps mode=%s effective=%s\n",mapsTuModeName(mapsMode),effective);}
+@@ -325,10 +337,10 @@ void setupMetalClient(bool admitted,const char *process,Environment env,Preferen
+  setupDiagBootFlagsWithFlags(tuDebugBootFlags(),env);
+  if(!strcmp(process,"backboardd")){
+   env("CA_DISABLE_FRAMEBUFFER_COMPRESSION","1",1);
+-  env("FUXI_M2V_IMAGE_POOL_MB","288",0);
+-  env("FUXI_M2V_IMAGE_POOL_IMAGES","1024",0);
+-  env("FUXI_M2V_SMALL_POOL_MB","96",0);
+-  env("FUXI_M2V_SMALL_POOL_IMAGES","768",0);
++  env("FUXI_M2V_IMAGE_POOL_MB","384",0);
++  env("FUXI_M2V_IMAGE_POOL_IMAGES","1536",0);
++  env("FUXI_M2V_SMALL_POOL_MB","128",0);
++  env("FUXI_M2V_SMALL_POOL_IMAGES","1024",0);
+   preference("CAEnableFramebufferCompression");
+   preference("CAEnableDeepFramebuffer");
+  }
+diff --git a/tools/fuxi-metal/ClientSetupTests.cpp b/tools/fuxi-metal/ClientSetupTests.cpp
+index be54d0c..8479083 100644
+--- a/tools/fuxi-metal/ClientSetupTests.cpp
++++ b/tools/fuxi-metal/ClientSetupTests.cpp
+@@ -123,8 +123,8 @@ int main(){
+  fuxi::setupMetalClient(true,"backboardd",env,pref);
+  assert(values.at("TU_DEBUG")=="sysmem,nocb");
+  assert(values.at("FUXI_M2V_HYB_LANE")=="1");
+- assert(values.at("FUXI_M2V_IMAGE_POOL_MB")=="288" && values.at("FUXI_M2V_IMAGE_POOL_IMAGES")=="1024");
+- assert(values.at("FUXI_M2V_SMALL_POOL_MB")=="96" && values.at("FUXI_M2V_SMALL_POOL_IMAGES")=="768");
++ assert(values.at("FUXI_M2V_IMAGE_POOL_MB")=="384" && values.at("FUXI_M2V_IMAGE_POOL_IMAGES")=="1536");
++ assert(values.at("FUXI_M2V_SMALL_POOL_MB")=="128" && values.at("FUXI_M2V_SMALL_POOL_IMAGES")=="1024");
+  values.clear();preferences.clear();
+  values["FUXI_M2V_IMAGE_POOL_MB"]="128";
+  values["FUXI_M2V_IMAGE_POOL_IMAGES"]="256";
+@@ -148,14 +148,15 @@ int main(){
+  values["TU_DEBUG"]="sysmem,nocb";
+  fuxi::setupMetalClient(true,"Maps",env,pref);
+  assert(values.at("TU_DEBUG")=="sysmem,nocb");
+- // 0046: Shared ADT uint32 parser & fuxi,maps-tu per-process TU_DEBUG matrix (0=flushall, 1=syncdraw, 2=rast_order, 3=pure)
++ // 0048: Expand fuxi,maps-tu range to 0..6 (0=flushall, 1=syncdraw, 2=rast_order, 3=pure, 4=gmem, 5=gmem-ncr, 6=syncpass)
+  uint32_t adtU32=99;
+- const uint8_t adtThree[4]={3,0,0,0},adtFour[4]={4,0,0,0};
+- assert(fuxi::parseAdtU32LeBounded(adtZero,4,3,adtU32) && adtU32==0);
+- assert(fuxi::parseAdtU32LeBounded(adtOne,4,3,adtU32) && adtU32==1);
+- assert(fuxi::parseAdtU32LeBounded(adtTwo,4,3,adtU32) && adtU32==2);
+- assert(fuxi::parseAdtU32LeBounded(adtThree,4,3,adtU32) && adtU32==3);
+- assert(!fuxi::parseAdtU32LeBounded(adtFour,4,3,adtU32) && !fuxi::parseAdtU32LeBounded(adtThree,3,3,adtU32));
++ const uint8_t adtThree[4]={3,0,0,0},adtSix[4]={6,0,0,0},adtSeven[4]={7,0,0,0};
++ assert(fuxi::parseAdtU32LeBounded(adtZero,4,6,adtU32) && adtU32==0);
++ assert(fuxi::parseAdtU32LeBounded(adtOne,4,6,adtU32) && adtU32==1);
++ assert(fuxi::parseAdtU32LeBounded(adtTwo,4,6,adtU32) && adtU32==2);
++ assert(fuxi::parseAdtU32LeBounded(adtThree,4,6,adtU32) && adtU32==3);
++ assert(fuxi::parseAdtU32LeBounded(adtSix,4,6,adtU32) && adtU32==6);
++ assert(!fuxi::parseAdtU32LeBounded(adtSeven,4,6,adtU32) && !fuxi::parseAdtU32LeBounded(adtThree,3,6,adtU32));
+  assert(fuxi::turnipProcessIsMaps("Maps") && fuxi::turnipProcessIsMaps("/Applications/Maps.app/Maps"));
+  assert(fuxi::turnipProcessIsMaps("com.apple.MapKit.SnapshotService"));
+  assert(!fuxi::turnipProcessIsMaps("backboardd") && !fuxi::turnipProcessIsMaps("SpringBoard") && !fuxi::turnipProcessIsMaps("Weather"));
+@@ -164,6 +165,7 @@ int main(){
+  assert(fuxi::resolveTurnipDebugFlagsForToken("nocb,hyb,syncdraw",false,resolved,sizeof(resolved),"syncdraw") && !strcmp(resolved,"sysmem,nocb,hyb,syncdraw"));
+  assert(fuxi::resolveTurnipDebugFlagsForToken("nocb,hyb",false,resolved,sizeof(resolved),"rast_order") && !strcmp(resolved,"sysmem,nocb,hyb,rast_order"));
+  assert(fuxi::resolveTurnipDebugFlagsForToken("nocb,hyb,rast_order",false,resolved,sizeof(resolved),"rast_order") && !strcmp(resolved,"sysmem,nocb,hyb,rast_order"));
++ assert(fuxi::resolveTurnipDebugFlagsForToken("nocb,hyb",false,resolved,sizeof(resolved),"syncpass") && !strcmp(resolved,"sysmem,nocb,hyb,syncpass"));
+  assert(fuxi::resolveTurnipDebugFlagsForToken("nocb,hyb",false,resolved,sizeof(resolved),"") && !strcmp(resolved,"sysmem,nocb,hyb"));
+  unsetenv("FUXI_MTL_TEST_ADT_MAPS_TU");
+  assert(fuxi::systemAdtMapsTuMode()==0);
+@@ -171,11 +173,18 @@ int main(){
+  setenv("FUXI_MTL_TEST_ADT_MAPS_TU","1",1);assert(fuxi::systemAdtMapsTuMode()==1);
+  setenv("FUXI_MTL_TEST_ADT_MAPS_TU","2",1);assert(fuxi::systemAdtMapsTuMode()==2);
+  setenv("FUXI_MTL_TEST_ADT_MAPS_TU","3",1);assert(fuxi::systemAdtMapsTuMode()==3);
+- setenv("FUXI_MTL_TEST_ADT_MAPS_TU","4",1);assert(fuxi::systemAdtMapsTuMode()==0);
++ setenv("FUXI_MTL_TEST_ADT_MAPS_TU","4",1);assert(fuxi::systemAdtMapsTuMode()==4);
++ setenv("FUXI_MTL_TEST_ADT_MAPS_TU","5",1);assert(fuxi::systemAdtMapsTuMode()==5);
++ setenv("FUXI_MTL_TEST_ADT_MAPS_TU","6",1);assert(fuxi::systemAdtMapsTuMode()==6);
++ setenv("FUXI_MTL_TEST_ADT_MAPS_TU","7",1);assert(fuxi::systemAdtMapsTuMode()==0);
+  setenv("FUXI_MTL_TEST_ADT_MAPS_TU","bad",1);assert(fuxi::systemAdtMapsTuMode()==0);
+- const char *expectedMapsMode[4]={"sysmem,nocb,flushall","sysmem,nocb,syncdraw","sysmem,nocb,rast_order","sysmem,nocb"};
+- const char *expectedMapsHyb[4]={"sysmem,nocb,hyb,flushall","sysmem,nocb,hyb,syncdraw","sysmem,nocb,hyb,rast_order","sysmem,nocb,hyb"};
+- for(uint32_t mode=0;mode<4;++mode){
++ const char *expectedMapsMode[7]={
++  "sysmem,nocb,flushall","sysmem,nocb,syncdraw","sysmem,nocb,rast_order","sysmem,nocb",
++  "gmem,nocb","gmem,nocb,noconcurrentresolves","sysmem,nocb,syncpass"};
++ const char *expectedMapsHyb[7]={
++  "sysmem,nocb,hyb,flushall","sysmem,nocb,hyb,syncdraw","sysmem,nocb,hyb,rast_order","sysmem,nocb,hyb",
++  "gmem,nocb,hyb","gmem,noconcurrentresolves,nocb,hyb","sysmem,nocb,hyb,syncpass"};
++ for(uint32_t mode=0;mode<7;++mode){
+   char envBuf[4]={(char)('0'+mode),0};
+   setenv("FUXI_MTL_TEST_ADT_MAPS_TU",envBuf,1);
+   for(const char *mapsProc:{"Maps","/Applications/Maps.app/Maps","com.apple.MapKit.SnapshotService"}){
+@@ -215,8 +224,8 @@ int main(){
+  assert(values.at("TU_DEBUG")=="gmem,nocb");
+  assert(values.at("TU_DEBUG").find("noconcurrentresolves")==std::string::npos);
+  assert(values.at("FUXI_M2V_HYB_LANE")=="1");
+- assert(values.at("FUXI_M2V_IMAGE_POOL_MB")=="288" && values.at("FUXI_M2V_IMAGE_POOL_IMAGES")=="1024");
+- assert(values.at("FUXI_M2V_SMALL_POOL_MB")=="96" && values.at("FUXI_M2V_SMALL_POOL_IMAGES")=="768");
++ assert(values.at("FUXI_M2V_IMAGE_POOL_MB")=="384" && values.at("FUXI_M2V_IMAGE_POOL_IMAGES")=="1536");
++ assert(values.at("FUXI_M2V_SMALL_POOL_MB")=="128" && values.at("FUXI_M2V_SMALL_POOL_IMAGES")=="1024");
+  assert(fuxi::resolveTurnipDebugFlagsEx("nocb,hyb",false,true,resolved,sizeof(resolved),nullptr) && !strcmp(resolved,"gmem,nocb,hyb"));
+  assert(fuxi::resolveTurnipDebugFlagsEx("gmem,nocb,hyb",false,true,resolved,sizeof(resolved),nullptr) && !strcmp(resolved,"gmem,nocb,hyb"));
+  assert(fuxi::resolveTurnipDebugFlagsEx("nocb,hyb",false,true,resolved,sizeof(resolved),"syncdraw") && !strcmp(resolved,"gmem,nocb,hyb,syncdraw"));
