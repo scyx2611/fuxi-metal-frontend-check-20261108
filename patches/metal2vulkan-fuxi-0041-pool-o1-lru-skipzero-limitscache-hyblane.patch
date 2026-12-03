@@ -1,0 +1,1200 @@
+diff --git a/crates/metal2vulkan-runtime/src/fuxi_census.rs b/crates/metal2vulkan-runtime/src/fuxi_census.rs
+index 9149b99..3ded2d9 100644
+--- a/crates/metal2vulkan-runtime/src/fuxi_census.rs
++++ b/crates/metal2vulkan-runtime/src/fuxi_census.rs
+@@ -471,14 +471,24 @@ pub(crate) fn active() -> bool {
+     on()
+ }
+ 
+-#[cold]
+-fn lane_start() -> bool {
+-    let state = match boot_value() {
++fn lane_state_from(boot: Option<u64>, env_lane: Option<&str>) -> u8 {
++    match boot {
+         Some(3) => ALTERNATE,
+         Some(v) if v >= 2 => ON,
+-        // (4 and up: ON without the census, `start`.)
+-        _ => OFF,
+-    };
++        // Explicit `fuxihyb=0`/`1` in boot-args overrides env; otherwise `FUXI_M2V_HYB_LANE=1`
++        // activates the hybrid lane per client without exhausting the 608-byte boot-args budget.
++        Some(_) => OFF,
++        None => match env_lane.map(str::trim) {
++            Some("1") => ON,
++            _ => OFF,
++        },
++    }
++}
++
++#[cold]
++fn lane_start() -> bool {
++    let env_lane = std::env::var("FUXI_M2V_HYB_LANE").ok();
++    let state = lane_state_from(boot_value(), env_lane.as_deref());
+     let _ = LANE.compare_exchange(UNKNOWN, state, Ordering::AcqRel, Ordering::Acquire);
+     lane()
+ }
+@@ -1008,3 +1018,23 @@ fn report(stats: &Stats, t: u64) {
+         line(&top);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn hyb_lane_env_enables_when_boot_arg_absent_and_honors_boot_override() {
++        assert_eq!(lane_state_from(None, None), OFF);
++        assert_eq!(lane_state_from(None, Some("0")), OFF);
++        assert_eq!(lane_state_from(None, Some("")), OFF);
++        assert_eq!(lane_state_from(None, Some("1")), ON);
++        assert_eq!(lane_state_from(None, Some(" 1 ")), ON);
++        // Explicit boot-arg keeps precedence over environment fallback.
++        assert_eq!(lane_state_from(Some(0), Some("1")), OFF);
++        assert_eq!(lane_state_from(Some(1), Some("1")), OFF);
++        assert_eq!(lane_state_from(Some(2), None), ON);
++        assert_eq!(lane_state_from(Some(3), Some("1")), ALTERNATE);
++        assert_eq!(lane_state_from(Some(4), None), ON);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/image_pool.rs b/crates/metal2vulkan-runtime/src/image_pool.rs
+index 482a082..e2e0203 100644
+--- a/crates/metal2vulkan-runtime/src/image_pool.rs
++++ b/crates/metal2vulkan-runtime/src/image_pool.rs
+@@ -19,7 +19,7 @@ use crate::device::lock;
+ use crate::memory::{Memory, MemoryClass, Placement};
+ use crate::release;
+ use ash::vk;
+-use std::collections::VecDeque;
++use std::collections::{HashMap, VecDeque};
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Mutex;
+ use std::time::{Duration, Instant};
+@@ -54,13 +54,13 @@ pub(super) const MAX_HOT_EXPIRED_PER_OP: usize = 8;
+ pub(super) const MAX_HOT_BUDGET_EVICTS_PER_OP: usize = 16;
+ 
+ const MIN_POOL_BUDGET_MB: u64 = 64;
+-const MAX_POOL_BUDGET_MB: u64 = 256;
++const MAX_POOL_BUDGET_MB: u64 = 384;
+ const MIN_POOL_BUDGET_IMAGES: usize = 128;
+-const MAX_POOL_BUDGET_IMAGES: usize = 1024;
++const MAX_POOL_BUDGET_IMAGES: usize = 1536;
+ const MIN_SMALL_POOL_BUDGET_MB: u64 = 16;
+-const MAX_SMALL_POOL_BUDGET_MB: u64 = 96;
++const MAX_SMALL_POOL_BUDGET_MB: u64 = 128;
+ const MIN_SMALL_POOL_BUDGET_IMAGES: usize = 64;
+-const MAX_SMALL_POOL_BUDGET_IMAGES: usize = 768;
++const MAX_SMALL_POOL_BUDGET_IMAGES: usize = 1024;
+ const LARGE_ZONE_MIN_BYTES_FLOOR: u64 = 128 << 20;
+ const LARGE_ZONE_RESERVED_BYTES: u64 = 96 << 20;
+ const LARGE_ZONE_RESERVED_IMAGES: usize = 64;
+@@ -134,48 +134,150 @@ pub(super) struct PooledImage {
+     pub(super) in_general: bool,
+ }
+ 
+-struct PoolEntry {
+-    image: PooledImage,
++struct PoolSlot {
++    image: Option<PooledImage>,
+     /// Timestamp sampled under the pool mutex when the entry was returned to the pool.
+     returned_at: Instant,
++    size: u64,
++    is_small: bool,
++    prev: Option<usize>,
++    next: Option<usize>,
++}
++
++#[derive(Default)]
++struct PartitionList {
++    head: Option<usize>,
++    tail: Option<usize>,
++    len: usize,
++    bytes: u64,
++}
++
++impl PartitionList {
++    fn push_back(&mut self, slots: &mut [PoolSlot], idx: usize) {
++        slots[idx].prev = self.tail;
++        slots[idx].next = None;
++        match self.tail {
++            Some(t) => slots[t].next = Some(idx),
++            None => self.head = Some(idx),
++        }
++        self.tail = Some(idx);
++        self.len += 1;
++        self.bytes = self.bytes.saturating_add(slots[idx].size);
++    }
++
++    fn unlink(&mut self, slots: &mut [PoolSlot], idx: usize) {
++        let prev = slots[idx].prev;
++        let next = slots[idx].next;
++        match prev {
++            Some(p) => slots[p].next = next,
++            None => self.head = next,
++        }
++        match next {
++            Some(n) => slots[n].prev = prev,
++            None => self.tail = prev,
++        }
++        slots[idx].prev = None;
++        slots[idx].next = None;
++        self.len -= 1;
++        self.bytes = self.bytes.saturating_sub(slots[idx].size);
++    }
+ }
+ 
+ #[derive(Default)]
+ struct ImagePoolInner {
+-    /// Oldest entries at the front (FIFO/LRU eviction), newest at the back (LIFO reuse), split by size.
+-    small: VecDeque<PoolEntry>,
+-    large: VecDeque<PoolEntry>,
+-    small_bytes: u64,
+-    large_bytes: u64,
++    slots: Vec<PoolSlot>,
++    vacant_slots: Vec<usize>,
++    /// Lookup index keyed by [`ImagePoolKey`]; slot indices stay ordered oldest-front / newest-back.
++    by_key: HashMap<ImagePoolKey, VecDeque<usize>>,
++    /// Oldest entries at `head` (LRU eviction), newest at `tail` (LIFO reuse), split by size.
++    small: PartitionList,
++    large: PartitionList,
++    last_returned_at: Option<Instant>,
++    non_monotonic_ttl: bool,
+ }
+ 
+ impl ImagePoolInner {
+     fn total_len(&self) -> usize {
+-        self.small.len() + self.large.len()
++        self.small.len + self.large.len
+     }
+ 
+     fn total_bytes(&self) -> u64 {
+-        self.small_bytes + self.large_bytes
++        self.small.bytes + self.large.bytes
++    }
++
++    fn detach_from_key(&mut self, key: &ImagePoolKey, idx: usize) {
++        if let Some(list) = self.by_key.get_mut(key) {
++            if list.front() == Some(&idx) {
++                list.pop_front();
++            } else if list.back() == Some(&idx) {
++                list.pop_back();
++            } else if let Some(pos) = list.iter().position(|&x| x == idx) {
++                list.remove(pos);
++            }
++            if list.is_empty() {
++                self.by_key.remove(key);
++            }
++        }
+     }
+ 
+-    fn evict_expired_from_queue(
+-        queue: &mut VecDeque<PoolEntry>,
+-        bytes: &mut u64,
++    fn remove_slot(&mut self, idx: usize) -> Option<PooledImage> {
++        let is_small = self.slots[idx].is_small;
++        if is_small {
++            self.small.unlink(&mut self.slots, idx);
++        } else {
++            self.large.unlink(&mut self.slots, idx);
++        }
++        let image = self.slots[idx].image.take()?;
++        self.detach_from_key(&image.key, idx);
++        self.vacant_slots.push(idx);
++        Some(image)
++    }
++
++    fn evict_expired_from_partition(
++        &mut self,
++        from_large: bool,
+         now: Instant,
+         expired: &mut Vec<PooledImage>,
+         remaining_limit: &mut usize,
+     ) {
+-        let mut idx = 0;
+-        while idx < queue.len() && *remaining_limit > 0 {
+-            if now.saturating_duration_since(queue[idx].returned_at) >= IMAGE_POOL_TTL {
+-                if let Some(entry) = queue.remove(idx) {
+-                    *bytes = bytes.saturating_sub(entry.image.placement.size());
+-                    expired.push(entry.image);
++        if !self.non_monotonic_ttl {
++            while *remaining_limit > 0 {
++                let head = if from_large {
++                    self.large.head
++                } else {
++                    self.small.head
++                };
++                let Some(idx) = head else {
++                    break;
++                };
++                if now.saturating_duration_since(self.slots[idx].returned_at) >= IMAGE_POOL_TTL {
++                    if let Some(img) = self.remove_slot(idx) {
++                        expired.push(img);
++                        *remaining_limit -= 1;
++                    }
++                } else {
++                    break;
++                }
++            }
++            return;
++        }
++        let mut curr = if from_large {
++            self.large.head
++        } else {
++            self.small.head
++        };
++        while let Some(idx) = curr {
++            if *remaining_limit == 0 {
++                break;
++            }
++            let next = self.slots[idx].next;
++            if now.saturating_duration_since(self.slots[idx].returned_at) >= IMAGE_POOL_TTL {
++                if let Some(img) = self.remove_slot(idx) {
++                    expired.push(img);
+                     *remaining_limit -= 1;
+                 }
+-            } else {
+-                idx += 1;
+             }
++            curr = next;
+         }
+     }
+ 
+@@ -185,54 +287,70 @@ impl ImagePoolInner {
+         expired: &mut Vec<PooledImage>,
+         limit: usize,
+     ) {
+-        // Bounded by MAX_POOL_IMAGES (320); reclaim expired large entries first to release memory
+-        // faster while honoring MAX_HOT_EXPIRED_PER_OP on hot operations.
+         let mut remaining = limit;
+-        Self::evict_expired_from_queue(
+-            &mut self.large,
+-            &mut self.large_bytes,
+-            now,
+-            expired,
+-            &mut remaining,
+-        );
+-        Self::evict_expired_from_queue(
+-            &mut self.small,
+-            &mut self.small_bytes,
+-            now,
+-            expired,
+-            &mut remaining,
+-        );
++        self.evict_expired_from_partition(true, now, expired, &mut remaining);
++        self.evict_expired_from_partition(false, now, expired, &mut remaining);
+     }
+ 
+-    fn take_from_queue(
+-        queue: &mut VecDeque<PoolEntry>,
+-        bytes: &mut u64,
+-        key: &ImagePoolKey,
+-    ) -> Option<PooledImage> {
+-        let idx = queue.iter().rposition(|entry| entry.image.key == *key)?;
+-        let entry = queue.remove(idx)?;
+-        *bytes = bytes.saturating_sub(entry.image.placement.size());
+-        Some(entry.image)
++    fn take_by_key(&mut self, key: &ImagePoolKey) -> Option<PooledImage> {
++        let idx = {
++            let list = self.by_key.get_mut(key)?;
++            let idx = list.pop_back()?;
++            if list.is_empty() {
++                self.by_key.remove(key);
++            }
++            idx
++        };
++        let is_small = self.slots[idx].is_small;
++        if is_small {
++            self.small.unlink(&mut self.slots, idx);
++        } else {
++            self.large.unlink(&mut self.slots, idx);
++        }
++        let image = self.slots[idx].image.take();
++        self.vacant_slots.push(idx);
++        image
+     }
+ 
+     fn pop_small_oldest(&mut self) -> Option<PooledImage> {
+-        self.small.pop_front().map(|e| {
+-            self.small_bytes = self.small_bytes.saturating_sub(e.image.placement.size());
+-            e.image
+-        })
++        let idx = self.small.head?;
++        self.remove_slot(idx)
+     }
+ 
+     fn pop_large_oldest(&mut self) -> Option<PooledImage> {
+-        self.large.pop_front().map(|e| {
+-            self.large_bytes = self.large_bytes.saturating_sub(e.image.placement.size());
+-            e.image
+-        })
++        let idx = self.large.head?;
++        self.remove_slot(idx)
+     }
+ 
+-    fn small_cap_hit(&self, is_small: bool, size: u64, small_max_images: usize, small_max_bytes: u64) -> bool {
+-        is_small
+-            && (self.small.len() >= small_max_images
+-                || self.small_bytes.saturating_add(size) > small_max_bytes)
++    fn small_front_size(&self) -> u64 {
++        self.small.head.map(|idx| self.slots[idx].size).unwrap_or(0)
++    }
++
++    fn small_cap_hit(
++        &self,
++        is_small: bool,
++        size: u64,
++        max_images: usize,
++        max_bytes: u64,
++        small_max_images: usize,
++        small_max_bytes: u64,
++    ) -> bool {
++        if !is_small {
++            return false;
++        }
++        let over_small = self.small.len >= small_max_images
++            || self.small.bytes.saturating_add(size) > small_max_bytes;
++        if !over_small {
++            return false;
++        }
++        // Allow small textures to borrow unused pool headroom when total pool budget is >= 128 MiB
++        // and large-zone reserved headroom (`96 MiB / 64 slots`) stays intact.
++        let can_borrow = max_bytes >= LARGE_ZONE_MIN_BYTES_FLOOR
++            && max_bytes.saturating_sub(self.total_bytes().saturating_add(size))
++                >= LARGE_ZONE_RESERVED_BYTES
++            && max_images.saturating_sub(self.total_len().saturating_add(1))
++                >= LARGE_ZONE_RESERVED_IMAGES;
++        !can_borrow
+     }
+ 
+     fn needs_budget_evict(
+@@ -249,7 +367,14 @@ impl ImagePoolInner {
+         {
+             return true;
+         }
+-        self.small_cap_hit(is_small, size, small_max_images, small_max_bytes)
++        self.small_cap_hit(
++            is_small,
++            size,
++            max_images,
++            max_bytes,
++            small_max_images,
++            small_max_bytes,
++        )
+     }
+ 
+     fn insert_or_decline_bounded(
+@@ -275,17 +400,31 @@ impl ImagePoolInner {
+                 small_max_bytes,
+             )
+         {
+-            let small_cap_hit = self.small_cap_hit(is_small, size, small_max_images, small_max_bytes);
++            let small_cap_hit = self.small_cap_hit(
++                is_small,
++                size,
++                max_images,
++                max_bytes,
++                small_max_images,
++                small_max_bytes,
++            );
++            let small_borrowing =
++                self.small.len > small_max_images || self.small.bytes > small_max_bytes;
+             let popped = if small_cap_hit {
+-                // Small zone's own quota can only be relieved by evicting small.
+                 self.pop_small_oldest()
+             } else if self.total_bytes().saturating_add(size) > max_bytes {
+-                // Total byte cap hit: evict large entries first to reclaim multi-MiB blocks
+-                // quickly and avoid draining tiny entries or declining when small is empty.
+-                self.pop_large_oldest().or_else(|| self.pop_small_oldest())
+-            } else if is_small {
+-                // Total entry count cap hit while small is under its own cap: prefer trimming
+-                // the target partition, falling back across zones if empty.
++                let need = self.total_bytes().saturating_add(size) - max_bytes;
++                let small_excess = self.small.bytes.saturating_sub(small_max_bytes);
++                let rem_ops = (MAX_HOT_BUDGET_EVICTS_PER_OP - budget_evicts) as u64;
++                if small_borrowing
++                    && small_excess >= need
++                    && self.small_front_size().saturating_mul(rem_ops) >= need
++                {
++                    self.pop_small_oldest().or_else(|| self.pop_large_oldest())
++                } else {
++                    self.pop_large_oldest().or_else(|| self.pop_small_oldest())
++                }
++            } else if is_small || (small_borrowing && self.small.len > small_max_images) {
+                 self.pop_small_oldest().or_else(|| self.pop_large_oldest())
+             } else {
+                 self.pop_large_oldest().or_else(|| self.pop_small_oldest())
+@@ -304,24 +443,39 @@ impl ImagePoolInner {
+             small_max_images,
+             small_max_bytes,
+         ) {
+-            // Bounded hot-path protection: after evicting up to MAX_HOT_BUDGET_EVICTS_PER_OP
+-            // entries, decline pooling `image` rather than exceeding hot destroy cost.
+             evicted.push(image);
+             return false;
+         }
++        if self.last_returned_at.is_some_and(|prev| now < prev) {
++            self.non_monotonic_ttl = true;
++        }
++        self.last_returned_at = Some(match self.last_returned_at {
++            Some(prev) => prev.max(now),
++            None => now,
++        });
++        let key = image.key.clone();
++        let slot = PoolSlot {
++            image: Some(image),
++            returned_at: now,
++            size,
++            is_small,
++            prev: None,
++            next: None,
++        };
++        let idx = if let Some(vacant_idx) = self.vacant_slots.pop() {
++            self.slots[vacant_idx] = slot;
++            vacant_idx
++        } else {
++            let new_idx = self.slots.len();
++            self.slots.push(slot);
++            new_idx
++        };
+         if is_small {
+-            self.small_bytes = self.small_bytes.saturating_add(size);
+-            self.small.push_back(PoolEntry {
+-                image,
+-                returned_at: now,
+-            });
++            self.small.push_back(&mut self.slots, idx);
+         } else {
+-            self.large_bytes = self.large_bytes.saturating_add(size);
+-            self.large.push_back(PoolEntry {
+-                image,
+-                returned_at: now,
+-            });
++            self.large.push_back(&mut self.slots, idx);
+         }
++        self.by_key.entry(key).or_default().push_back(idx);
+         true
+     }
+ }
+@@ -357,9 +511,9 @@ impl Default for ImagePool {
+ }
+ 
+ impl ImagePool {
+-    /// Construct an `ImagePool` honoring optional `FUXI_M2V_IMAGE_POOL_MB` (`64..=256`),
+-    /// `FUXI_M2V_IMAGE_POOL_IMAGES` (`128..=1024`), `FUXI_M2V_SMALL_POOL_MB` (`16..=96`), and
+-    /// `FUXI_M2V_SMALL_POOL_IMAGES` (`64..=768`), falling back to `104 MiB / 320` and `32 MiB / 192`.
++    /// Construct an `ImagePool` honoring optional `FUXI_M2V_IMAGE_POOL_MB` (`64..=384`),
++    /// `FUXI_M2V_IMAGE_POOL_IMAGES` (`128..=1536`), `FUXI_M2V_SMALL_POOL_MB` (`16..=128`), and
++    /// `FUXI_M2V_SMALL_POOL_IMAGES` (`64..=1024`), falling back to `104 MiB / 320` and `32 MiB / 192`.
+     pub(super) fn from_env() -> Self {
+         let max_bytes = parse_pool_bytes_mb(std::env::var("FUXI_M2V_IMAGE_POOL_MB").ok().as_deref());
+         let max_images = parse_pool_images(std::env::var("FUXI_M2V_IMAGE_POOL_IMAGES").ok().as_deref());
+@@ -424,16 +578,7 @@ impl ImagePool {
+         let mut expired = Vec::new();
+         let mut inner = lock(&self.inner);
+         inner.evict_expired_bounded(now, &mut expired, MAX_HOT_EXPIRED_PER_OP);
+-        let hit = {
+-            let ImagePoolInner {
+-                small,
+-                large,
+-                small_bytes,
+-                large_bytes,
+-            } = &mut *inner;
+-            ImagePoolInner::take_from_queue(large, large_bytes, key)
+-                .or_else(|| ImagePoolInner::take_from_queue(small, small_bytes, key))
+-        };
++        let hit = inner.take_by_key(key);
+         drop(inner);
+         if !expired.is_empty() {
+             self.evicts.fetch_add(expired.len() as u64, Ordering::Relaxed);
+@@ -510,10 +655,18 @@ impl ImagePool {
+     /// Drain every pooled entry (for memory pressure trimming or device teardown).
+     pub(super) fn drain_all(&self) -> Vec<PooledImage> {
+         let mut inner = lock(&self.inner);
+-        inner.small_bytes = 0;
+-        inner.large_bytes = 0;
+-        let mut drained: Vec<PooledImage> = inner.large.drain(..).map(|entry| entry.image).collect();
+-        drained.extend(inner.small.drain(..).map(|entry| entry.image));
++        let mut drained = Vec::with_capacity(inner.total_len());
++        while let Some(img) = inner.pop_large_oldest() {
++            drained.push(img);
++        }
++        while let Some(img) = inner.pop_small_oldest() {
++            drained.push(img);
++        }
++        inner.slots.clear();
++        inner.vacant_slots.clear();
++        inner.by_key.clear();
++        inner.last_returned_at = None;
++        inner.non_monotonic_ttl = false;
+         drop(inner);
+         if !drained.is_empty() {
+             self.evicts.fetch_add(drained.len() as u64, Ordering::Relaxed);
+@@ -532,7 +685,7 @@ impl ImagePool {
+     #[cfg(test)]
+     pub(super) fn partition_stats(&self) -> (usize, u64, usize, u64) {
+         let inner = lock(&self.inner);
+-        (inner.small.len(), inner.small_bytes, inner.large.len(), inner.large_bytes)
++        (inner.small.len, inner.small.bytes, inner.large.len, inner.large.bytes)
+     }
+ 
+     /// Cumulative atomic hit/miss/evict/decline counts plus current `(entries, bytes)` in the pool.
+diff --git a/crates/metal2vulkan-runtime/src/tests/image_pool.rs b/crates/metal2vulkan-runtime/src/tests/image_pool.rs
+index f9a7379..193086e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/image_pool.rs
++++ b/crates/metal2vulkan-runtime/src/tests/image_pool.rs
+@@ -967,13 +967,13 @@ fn budget_env_parsing_and_backboard_pool_override() {
+     assert_eq!(parse_pool_images(Some("512")), 512);
+     assert_eq!(parse_pool_images(Some(" 512 ")), 512);
+ 
+-    // 3. Lower & upper clamping bounds
++    // 3. Lower & upper clamping bounds (64..=384 MiB, 128..=1536 images)
+     assert_eq!(parse_pool_bytes_mb(Some("1")), 64 << 20);
+     assert_eq!(parse_pool_bytes_mb(Some("0")), 64 << 20);
+-    assert_eq!(parse_pool_bytes_mb(Some("999")), 256 << 20);
++    assert_eq!(parse_pool_bytes_mb(Some("999")), 384 << 20);
+     assert_eq!(parse_pool_images(Some("10")), 128);
+     assert_eq!(parse_pool_images(Some("0")), 128);
+-    assert_eq!(parse_pool_images(Some("5000")), 1024);
++    assert_eq!(parse_pool_images(Some("5000")), 1536);
+ 
+     // 4. Invalid strings fall back cleanly to defaults
+     for bad in ["", "   ", "abc", "-5", "192M", "192.5"] {
+@@ -1041,15 +1041,15 @@ fn small_pool_budget_env_parsing_invariants_and_224m_512_override() {
+     assert_eq!(parse_small_pool_images(Some("512")), 512);
+     assert_eq!(parse_small_pool_images(Some(" 512 ")), 512);
+ 
+-    // 3. Lower & upper clamping bounds (16..=96 MiB, 64..=768 images)
++    // 3. Lower & upper clamping bounds (16..=128 MiB, 64..=1024 images)
+     assert_eq!(parse_small_pool_bytes_mb(Some("0")), 16 << 20);
+     assert_eq!(parse_small_pool_bytes_mb(Some("15")), 16 << 20);
+-    assert_eq!(parse_small_pool_bytes_mb(Some("97")), 96 << 20);
+-    assert_eq!(parse_small_pool_bytes_mb(Some("999")), 96 << 20);
++    assert_eq!(parse_small_pool_bytes_mb(Some("129")), 128 << 20);
++    assert_eq!(parse_small_pool_bytes_mb(Some("999")), 128 << 20);
+     assert_eq!(parse_small_pool_images(Some("0")), 64);
+     assert_eq!(parse_small_pool_images(Some("63")), 64);
+-    assert_eq!(parse_small_pool_images(Some("769")), 768);
+-    assert_eq!(parse_small_pool_images(Some("5000")), 768);
++    assert_eq!(parse_small_pool_images(Some("1025")), 1024);
++    assert_eq!(parse_small_pool_images(Some("5000")), 1024);
+ 
+     // 4. Invalid strings fall back cleanly to defaults
+     for bad in ["", "   ", "abc", "-1", "64M", "32.5"] {
+@@ -1136,3 +1136,82 @@ fn small_pool_budget_env_parsing_invariants_and_224m_512_override() {
+     destroy_entries(&harness.vk, &harness.memory, drained);
+     assert_eq!(pool.stats(), (0, 0));
+ }
++
++#[test]
++fn small_borrowing_uses_unused_headroom_up_to_288m_1024_and_reclaims_for_large() {
++    let harness = MockHarness::new();
++    let pool = ImagePool::with_budgets_ext(
++        parse_pool_bytes_mb(Some("288")),
++        parse_pool_images(Some("1024")),
++        parse_small_pool_bytes_mb(Some("96")),
++        parse_small_pool_images(Some("768")),
++    );
++    assert_eq!(pool.budgets(), (288 << 20, 1024));
++    assert_eq!(pool.small_budgets(), (96 << 20, 768));
++
++    let t0 = Instant::now();
++    let base = base_key();
++
++    // Insert 900 small entries (128 KiB each = 112.5 MiB > 96 MiB / 768 small caps), leaving
++    // >= 175 MiB and 124 slots (> 96 MiB / 64 large reserve). Borrowing absorbs all with 0 evicts.
++    for i in 0..900u64 {
++        let now = t0 + Duration::from_millis(i);
++        let k = ImagePoolKey {
++            extent: [100 + (i as u32 % 45) * 4, 100 + (i as u32 / 45) * 4, 1],
++            ..base.clone()
++        };
++        assert!(pool
++            .give_back_at(make_entry(&harness, k, 90_000 + i, 128 * 1024, now), now)
++            .is_empty());
++    }
++    assert_eq!(pool.partition_stats(), (900, 900 * 128 * 1024, 0, 0));
++    assert_eq!(pool.telemetry_stats().evicts, 0);
++
++    // LIFO take/return round-trip works in O(1) even with duplicate keys.
++    let dup_key = ImagePoolKey { extent: [777, 888, 1], ..base.clone() };
++    assert!(pool
++        .give_back_at(make_entry(&harness, dup_key.clone(), 95_001, 256 * 1024, t0 + Duration::from_secs(1)), t0 + Duration::from_secs(1))
++        .is_empty());
++    assert!(pool
++        .give_back_at(make_entry(&harness, dup_key.clone(), 95_002, 256 * 1024, t0 + Duration::from_secs(1)), t0 + Duration::from_secs(1))
++        .is_empty());
++    let (h1, e1) = pool.take_at(&dup_key, t0 + Duration::from_secs(2));
++    assert!(e1.is_empty());
++    assert_eq!(h1.as_ref().unwrap().raw.as_raw(), 95_002);
++    let (h2, e2) = pool.take_at(&dup_key, t0 + Duration::from_secs(2));
++    assert!(e2.is_empty());
++    assert_eq!(h2.as_ref().unwrap().raw.as_raw(), 95_001);
++    assert!(pool.give_back_at(h1.unwrap(), t0 + Duration::from_secs(2)).is_empty());
++    assert!(pool.give_back_at(h2.unwrap(), t0 + Duration::from_secs(2)).is_empty());
++    let (h3, _) = pool.take_at(&dup_key, t0 + Duration::from_secs(2));
++    assert_eq!(h3.as_ref().unwrap().raw.as_raw(), 95_001);
++    let (h4, _) = pool.take_at(&dup_key, t0 + Duration::from_secs(2));
++    assert_eq!(h4.as_ref().unwrap().raw.as_raw(), 95_002);
++    destroy_entries(&harness.vk, &harness.memory, vec![h3.unwrap(), h4.unwrap()]);
++
++    // Fill large zone up to remaining total headroom (175.5 MiB -> 15 x 11 MiB = 165 MiB; total = 277.5 MiB) -> 0 evicts!
++    for j in 0..15u64 {
++        let now = t0 + Duration::from_secs(3) + Duration::from_millis(j);
++        let k = ImagePoolKey { extent: [1125 + j as u32 * 4, 2500, 1], ..base.clone() };
++        assert!(pool
++            .give_back_at(make_entry(&harness, k, 96_000 + j, 11 << 20, now), now)
++            .is_empty());
++    }
++    assert_eq!(pool.partition_stats(), (900, 900 * 128 * 1024, 15, 165 << 20));
++
++    // A 16th 11 MiB large entry needs ~0.5 MiB over 288 MiB: must reclaim borrowed small entries
++    // first (`90_000..`) without evicting any large entry or declining.
++    let extra_large = ImagePoolKey { extent: [1200, 2500, 1], ..base.clone() };
++    let ev = pool.give_back_at(
++        make_entry(&harness, extra_large, 97_000, 11 << 20, t0 + Duration::from_secs(4)),
++        t0 + Duration::from_secs(4),
++    );
++    assert!(!ev.is_empty());
++    assert!(ev.iter().all(|e| e.raw.as_raw() < 91_000), "must reclaim borrowed small entries before large");
++    destroy_entries(&harness.vk, &harness.memory, ev);
++    assert_eq!(pool.telemetry_stats().declines, 0);
++
++    let drained = pool.drain_all();
++    destroy_entries(&harness.vk, &harness.memory, drained);
++    assert_eq!(pool.stats(), (0, 0));
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/texture.rs b/crates/metal2vulkan-runtime/src/tests/texture.rs
+index 5ebb31f..de25e7c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/texture.rs
++++ b/crates/metal2vulkan-runtime/src/tests/texture.rs
+@@ -153,3 +153,70 @@ fn zero_copies_cover_every_texel_once_in_bands() {
+     assert_eq!(copies.len(), 6);
+     assert!(copies.iter().all(|c| c.size[1] == 1));
+ }
++
++#[test]
++fn pool_rezero_skips_only_general_pool_hits_unless_overridden() {
++    use super::super::Device;
++    assert!(!Device::parse_pool_zero_on_hit(None));
++    assert!(!Device::parse_pool_zero_on_hit(Some("0")));
++    assert!(!Device::parse_pool_zero_on_hit(Some("")));
++    assert!(Device::parse_pool_zero_on_hit(Some("1")));
++    assert!(Device::parse_pool_zero_on_hit(Some(" 1 ")));
++
++    assert!(Device::should_skip_pool_rezero(true, true, false));
++    assert!(!Device::should_skip_pool_rezero(false, true, false));
++    assert!(!Device::should_skip_pool_rezero(false, false, false));
++    assert!(!Device::should_skip_pool_rezero(true, false, false));
++    assert!(!Device::should_skip_pool_rezero(true, true, true));
++}
++
++#[test]
++fn image_limits_cache_deduplicates_queries_across_extents() {
++    use super::super::texture::{ImageLimitsCache, ImageLimitsKey};
++    let mut cache = ImageLimitsCache::default();
++    let info_small = vk::ImageCreateInfo::default()
++        .image_type(vk::ImageType::TYPE_2D)
++        .format(vk::Format::B8G8R8A8_UNORM)
++        .tiling(vk::ImageTiling::OPTIMAL)
++        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT)
++        .extent(vk::Extent3D { width: 128, height: 128, depth: 1 });
++    let info_large = vk::ImageCreateInfo::default()
++        .image_type(vk::ImageType::TYPE_2D)
++        .format(vk::Format::B8G8R8A8_UNORM)
++        .tiling(vk::ImageTiling::OPTIMAL)
++        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT)
++        .extent(vk::Extent3D { width: 1125, height: 2500, depth: 1 });
++
++    let view_fmts = [vk::Format::B8G8R8A8_SRGB];
++    let k1 = ImageLimitsKey::of(&info_small, &view_fmts);
++    let k2 = ImageLimitsKey::of(&info_large, &view_fmts);
++    assert!(k1 == k2);
++
++    let props = vk::ImageFormatProperties {
++        max_extent: vk::Extent3D { width: 16384, height: 16384, depth: 1 },
++        max_mip_levels: 15,
++        max_array_layers: 2048,
++        sample_counts: vk::SampleCountFlags::TYPE_1,
++        max_resource_size: 1 << 32,
++    };
++    assert!(cache.get_optimal(&k1).is_none());
++    cache.insert_optimal(k1, props);
++    assert_eq!(cache.cached_optimal_len(), 1);
++    assert_eq!(cache.get_optimal(&k2).unwrap().max_extent.width, 16384);
++
++    let k_host_diff_usage = ImageLimitsKey::of(
++        &info_large.usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::HOST_TRANSFER_EXT),
++        &view_fmts,
++    );
++    assert!(cache.get_host(&k_host_diff_usage).is_none());
++    cache.insert_host(
++        k_host_diff_usage.clone(),
++        (props, vk::ExternalMemoryFeatureFlags::IMPORTABLE, true),
++    );
++    let cached_host = cache.get_host(&k_host_diff_usage).unwrap();
++    assert!(cached_host.2);
++    assert_eq!(
++        cached_host.1.as_raw(),
++        vk::ExternalMemoryFeatureFlags::IMPORTABLE.as_raw()
++    );
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 4c8b3c0..bd2c708 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -213,6 +213,73 @@ pub(super) struct TextureState {
+     pub(super) first_moves: first_move::FirstMoves,
+     /// The decoded twins' CPU decodes and the thread that runs them (`texture/twin_decode.rs`).
+     pub(super) twin_decodes: twin_decode::TwinDecodes,
++    /// Cached physical-device image format properties for `image_limits` and `host_image_limits`.
++    pub(super) image_limits_cache: Mutex<ImageLimitsCache>,
++}
++
++/// Lookup key for [`VkPhysicalDeviceImageFormatProperties2`] queries (`image_limits` /
++/// `host_image_limits`): excludes extent, mip count, layers, samples, and sharing mode.
++#[derive(Clone, PartialEq, Eq, Hash)]
++pub(super) struct ImageLimitsKey {
++    pub(super) format: vk::Format,
++    pub(super) image_type: vk::ImageType,
++    pub(super) tiling: vk::ImageTiling,
++    pub(super) usage: vk::ImageUsageFlags,
++    pub(super) flags: vk::ImageCreateFlags,
++    pub(super) view_formats: Vec<vk::Format>,
++}
++
++impl ImageLimitsKey {
++    pub(super) fn of(info: &vk::ImageCreateInfo<'_>, view_formats: &[vk::Format]) -> Self {
++        Self {
++            format: info.format,
++            image_type: info.image_type,
++            tiling: info.tiling,
++            usage: info.usage,
++            flags: info.flags,
++            view_formats: view_formats.to_vec(),
++        }
++    }
++}
++
++/// Per-device cache of `vkGetPhysicalDeviceImageFormatProperties2` responses.
++#[derive(Default)]
++pub(super) struct ImageLimitsCache {
++    optimal: HashMap<ImageLimitsKey, vk::ImageFormatProperties>,
++    host: HashMap<
++        ImageLimitsKey,
++        (vk::ImageFormatProperties, vk::ExternalMemoryFeatureFlags, bool),
++    >,
++}
++
++impl ImageLimitsCache {
++    pub(super) fn get_optimal(&self, key: &ImageLimitsKey) -> Option<vk::ImageFormatProperties> {
++        self.optimal.get(key).copied()
++    }
++
++    pub(super) fn insert_optimal(&mut self, key: ImageLimitsKey, props: vk::ImageFormatProperties) {
++        self.optimal.entry(key).or_insert(props);
++    }
++
++    pub(super) fn get_host(
++        &self,
++        key: &ImageLimitsKey,
++    ) -> Option<(vk::ImageFormatProperties, vk::ExternalMemoryFeatureFlags, bool)> {
++        self.host.get(key).copied()
++    }
++
++    pub(super) fn insert_host(
++        &mut self,
++        key: ImageLimitsKey,
++        entry: (vk::ImageFormatProperties, vk::ExternalMemoryFeatureFlags, bool),
++    ) {
++        self.host.entry(key).or_insert(entry);
++    }
++
++    #[cfg(test)]
++    pub(super) fn cached_optimal_len(&self) -> usize {
++        self.optimal.len()
++    }
+ }
+ 
+ impl TextureState {
+@@ -244,6 +311,7 @@ impl TextureState {
+             storage_forms: storage_form::StorageForms::default(),
+             first_moves: first_move::FirstMoves::default(),
+             twin_decodes: twin_decode::TwinDecodes::default(),
++            image_limits_cache: Mutex::new(ImageLimitsCache::default()),
+         }
+     }
+ 
+@@ -2238,13 +2306,17 @@ impl Device {
+     }
+ 
+     /// The device's limits for an image of `info`, viewed as `view_formats`: all 0 where it
+-    /// makes no such image.
++    /// makes no such image. Cached on [`TextureState::image_limits_cache`].
+     pub(super) fn image_limits(
+         &self,
+         info: &vk::ImageCreateInfo<'_>,
+         view_formats: &[vk::Format],
+     ) -> Result<vk::ImageFormatProperties, Error> {
+         let shared = self.shared();
++        let key = ImageLimitsKey::of(info, view_formats);
++        if let Some(cached) = lock(&shared.textures.image_limits_cache).get_optimal(&key) {
++            return Ok(cached);
++        }
+         let mut query_list = vk::ImageFormatListCreateInfo::default().view_formats(view_formats);
+         let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
+             .format(info.format)
+@@ -2268,66 +2340,83 @@ impl Device {
+                     &mut properties,
+                 )
+         };
+-        match queried {
+-            Ok(()) => Ok(properties.image_format_properties),
++        let result = match queried {
++            Ok(()) => properties.image_format_properties,
+             // The combination is unsupported: every limit is 0, as the query reports it.
+-            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(vk::ImageFormatProperties::default()),
+-            Err(error) => Err(vulkan(error)),
+-        }
++            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => vk::ImageFormatProperties::default(),
++            Err(error) => return Err(vulkan(error)),
++        };
++        lock(&shared.textures.image_limits_cache).insert_optimal(key, result);
++        Ok(result)
+     }
+ 
+     /// The device's limits for an image of `info` (with `view_formats`) made for host
+     /// allocations (`VK_EXT_external_memory_host`), where it imports host memory for such an
+     /// image without a dedicated allocation; why not where it does not, or makes no such image
+-    /// (The refusal named).
++    /// (The refusal named). Cached on [`TextureState::image_limits_cache`].
+     pub(super) fn host_image_limits(
+         &self,
+         info: &vk::ImageCreateInfo<'_>,
+         view_formats: &[vk::Format],
+     ) -> Result<Result<vk::ImageFormatProperties, LinearRefusal>, Error> {
+         let shared = self.shared();
+-        let mut query_list = vk::ImageFormatListCreateInfo::default().view_formats(view_formats);
+-        let mut host = vk::PhysicalDeviceExternalImageFormatInfo::default()
+-            .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+-        let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
+-            .format(info.format)
+-            .ty(info.image_type)
+-            .tiling(info.tiling)
+-            .usage(info.usage)
+-            .flags(info.flags)
+-            .push_next(&mut host);
+-        if !view_formats.is_empty() {
+-            query = query.push_next(&mut query_list);
+-        }
+-        let mut external = vk::ExternalImageFormatProperties::default();
+-        let mut properties = vk::ImageFormatProperties2::default().push_next(&mut external);
+-        // SAFETY: the physical device is the instance's, at Vulkan 1.2 or later; `query` and its
+-        // chain, and `properties` and its chain, live for the call.
+-        let queried = unsafe {
+-            shared
+-                .instance
+-                .raw
+-                .get_physical_device_image_format_properties2(
+-                    shared.physical,
+-                    &query,
+-                    &mut properties,
+-                )
+-        };
+-        let limits = properties.image_format_properties;
+-        let features = external.external_memory_properties.external_memory_features;
+-        match queried {
+-            Ok(()) => {
+-                let importable = features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+-                    && !features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY);
+-                match importable {
+-                    true => Ok(Ok(limits)),
+-                    false => Ok(Err(LinearRefusal::NotImportable(features))),
++        let key = ImageLimitsKey::of(info, view_formats);
++        let (limits, features, supported) =
++            if let Some(cached) = lock(&shared.textures.image_limits_cache).get_host(&key) {
++                cached
++            } else {
++                let mut query_list =
++                    vk::ImageFormatListCreateInfo::default().view_formats(view_formats);
++                let mut host = vk::PhysicalDeviceExternalImageFormatInfo::default()
++                    .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
++                let mut query = vk::PhysicalDeviceImageFormatInfo2::default()
++                    .format(info.format)
++                    .ty(info.image_type)
++                    .tiling(info.tiling)
++                    .usage(info.usage)
++                    .flags(info.flags)
++                    .push_next(&mut host);
++                if !view_formats.is_empty() {
++                    query = query.push_next(&mut query_list);
+                 }
+-            }
+-            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => {
+-                Ok(Err(LinearRefusal::Need(LinearNeed::Image)))
+-            }
+-            Err(error) => Err(vulkan(error)),
++                let mut external = vk::ExternalImageFormatProperties::default();
++                let mut properties = vk::ImageFormatProperties2::default().push_next(&mut external);
++                // SAFETY: the physical device is the instance's, at Vulkan 1.2 or later; `query` and its
++                // chain, and `properties` and its chain, live for the call.
++                let queried = unsafe {
++                    shared
++                        .instance
++                        .raw
++                        .get_physical_device_image_format_properties2(
++                            shared.physical,
++                            &query,
++                            &mut properties,
++                        )
++                };
++                let entry = match queried {
++                    Ok(()) => (
++                        properties.image_format_properties,
++                        external.external_memory_properties.external_memory_features,
++                        true,
++                    ),
++                    Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => (
++                        vk::ImageFormatProperties::default(),
++                        vk::ExternalMemoryFeatureFlags::empty(),
++                        false,
++                    ),
++                    Err(error) => return Err(vulkan(error)),
++                };
++                lock(&shared.textures.image_limits_cache).insert_host(key, entry);
++                entry
++            };
++        if !supported {
++            return Ok(Err(LinearRefusal::Need(LinearNeed::Image)));
++        }
++        let importable = features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
++            && !features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY);
++        match importable {
++            true => Ok(Ok(limits)),
++            false => Ok(Err(LinearRefusal::NotImportable(features))),
+         }
+     }
+ 
+@@ -3474,6 +3563,25 @@ impl Device {
+         self.new_image_starting_impl(plan, layout, descriptor, identity, start, owner, false)
+     }
+ 
++    pub(super) fn parse_pool_zero_on_hit(raw: Option<&str>) -> bool {
++        raw.is_some_and(|value| value.trim() == "1")
++    }
++
++    fn fuxi_pool_zero_on_hit() -> bool {
++        static ZERO_ON_HIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ZERO_ON_HIT.get_or_init(|| {
++            Self::parse_pool_zero_on_hit(std::env::var("FUXI_M2V_POOL_ZERO_ON_HIT").ok().as_deref())
++        })
++    }
++
++    pub(super) fn should_skip_pool_rezero(
++        from_pool: bool,
++        in_general: bool,
++        zero_on_hit: bool,
++    ) -> bool {
++        from_pool && in_general && !zero_on_hit
++    }
++
+     fn new_image_starting_impl(
+         &self,
+         plan: ImagePlan,
+@@ -3520,63 +3628,79 @@ impl Device {
+             let (hit, expired) = shared.image_pool.take(&key);
+             image_pool::destroy_entries(shared.vk(), &shared.memory, expired);
+             if let Some(entry) = hit {
+-                pooled_hit = Some((hosted_plan, entry.raw, entry.placement, true, entry.in_general, key));
++                pooled_hit = Some((
++                    hosted_plan,
++                    entry.raw,
++                    entry.placement,
++                    true,
++                    entry.in_general,
++                    key,
++                    true,
++                ));
+             }
+         }
+-        let (plan, raw, placement, host_copies, in_general, used_pool_key) = match pooled_hit {
+-            Some(hit) => hit,
+-            None => {
+-                let hosted = match can_host {
+-                    true => self.host_placed_image(&plan, layout.texture_type, class, staged),
+-                    false => None,
+-                };
+-                match hosted {
+-                    Some((hosted_plan, raw, placement)) => {
+-                        let key = Self::image_pool_key(&hosted_plan, false, class);
+-                        (hosted_plan, raw, placement, true, false, key)
+-                    }
+-                    None => {
+-                        let key = Self::image_pool_key(&plan, staged, class);
+-                        let pooled = if poolable && !self.is_lost() {
+-                            let (hit, expired) = shared.image_pool.take(&key);
+-                            image_pool::destroy_entries(shared.vk(), &shared.memory, expired);
+-                            hit
+-                        } else {
+-                            None
+-                        };
+-                        match pooled {
+-                            Some(entry) => (
+-                                plan,
+-                                entry.raw,
+-                                entry.placement,
+-                                entry.host_copies,
+-                                entry.in_general,
+-                                key,
+-                            ),
+-                            None => {
+-                                let sharing = match staged {
+-                                    true => self.staging_sharing(),
+-                                    false => None,
+-                                };
+-                                let sharing = sharing.unwrap_or_else(|| shared.sharing());
+-                                let (raw, placement) =
+-                                    self.placed_image(&plan, layout.texture_type, class, sharing)?;
+-                                (plan, raw, placement, false, false, key)
++        let (plan, raw, placement, host_copies, in_general, used_pool_key, from_pool) =
++            match pooled_hit {
++                Some(hit) => hit,
++                None => {
++                    let hosted = match can_host {
++                        true => self.host_placed_image(&plan, layout.texture_type, class, staged),
++                        false => None,
++                    };
++                    match hosted {
++                        Some((hosted_plan, raw, placement)) => {
++                            let key = Self::image_pool_key(&hosted_plan, false, class);
++                            (hosted_plan, raw, placement, true, false, key, false)
++                        }
++                        None => {
++                            let key = Self::image_pool_key(&plan, staged, class);
++                            let pooled = if poolable && !self.is_lost() {
++                                let (hit, expired) = shared.image_pool.take(&key);
++                                image_pool::destroy_entries(shared.vk(), &shared.memory, expired);
++                                hit
++                            } else {
++                                None
++                            };
++                            match pooled {
++                                Some(entry) => (
++                                    plan,
++                                    entry.raw,
++                                    entry.placement,
++                                    entry.host_copies,
++                                    entry.in_general,
++                                    key,
++                                    true,
++                                ),
++                                None => {
++                                    let sharing = match staged {
++                                        true => self.staging_sharing(),
++                                        false => None,
++                                    };
++                                    let sharing = sharing.unwrap_or_else(|| shared.sharing());
++                                    let (raw, placement) =
++                                        self.placed_image(&plan, layout.texture_type, class, sharing)?;
++                                    (plan, raw, placement, false, false, key, false)
++                                }
+                             }
+                         }
+                     }
+                 }
+-            }
+-        };
++            };
++        let skip_pool_rezero = Self::should_skip_pool_rezero(
++            from_pool,
++            in_general,
++            Self::fuxi_pool_zero_on_hit(),
++        );
+         let staging_copies = staged && !host_copies;
+         // It reads no source, and is the device's fast clear where it has one; it alone writes a
+         // multisampled image's samples, which no copy writes.
+         // A queue of transfers alone clears nothing: it copies the zeros.
+         let clear =
+             !held && !moved && !host_copies && !staging_copies && self.clears_to_zero(&plan);
+-        let zero = if held || moved || clear {
++        let can_transfer_zero = host_copies || plan.usage.contains(ImageUsageFlags::TRANSFER_DST);
++        let zero = if held || moved || clear || skip_pool_rezero {
+             None
+-        } else if host_copies || plan.usage.contains(ImageUsageFlags::TRANSFER_DST) {
++        } else if can_transfer_zero {
+             let units = copy_units(plan.format, plan.pixel_format);
+             let volume = layout.texture_type == TextureType::Type3D;
+             Some(zero_copies(
+@@ -3617,11 +3741,21 @@ impl Device {
+             staging_copies,
+             objects: ObjectsToken::default(),
+         };
+-        if !held && !moved && !clear && zero.is_none() {
++        if !held && !moved && !clear && !can_transfer_zero {
+             // The image cannot be written by a clear or a copy, so it cannot start as Metal's
+             // does.
+             return Err(Error::NotImplemented(RuntimeGap::Textures));
+         }
++        // Pool hit in `GENERAL`: skip redundant CPU `vec![0]` / `host_copy::write` when
++        // `!FUXI_M2V_POOL_ZERO_ON_HIT`.
++        if !held && !moved && host_copies && skip_pool_rezero {
++            if poolable {
++                if let Owner::Runtime { pool_key, .. } = &mut image.owner {
++                    *pool_key = Some(used_pool_key);
++                }
++            }
++            return Ok(image);
++        }
+         // Dropping `image` on failure releases everything above.
+         if let (true, Some((length, copies)), Some(functions)) =
+             (host_copies, &zero, self.shared().host_copies.as_ref())
+@@ -3687,6 +3821,15 @@ impl Device {
+             }
+             return Ok(image);
+         }
++        // Pool hit in `GENERAL` on staging path: skip redundant `Staging::new` + `submit_staging`.
++        if !held && !moved && staging_copies && skip_pool_rezero {
++            if poolable {
++                if let Owner::Runtime { pool_key, .. } = &mut image.owner {
++                    *pool_key = Some(used_pool_key);
++                }
++            }
++            return Ok(image);
++        }
+         // Its zeros are a staging buffer's, which nothing else uses: the device's own zeros are
+         // exclusive to its families. Dropping `image` on failure releases everything above.
+         if let (true, Some((length, copies))) = (staging_copies, &zero) {
+@@ -3715,20 +3858,20 @@ impl Device {
+             }
+             false => None,
+         };
+-        let first = match patterned {
+-            Some(patterned) => first.patterned(patterned),
+-            None => first,
+-        };
+-        // Dropping `image` on failure releases everything above.
+-        let first = match zero {
+-            Some((length, copies)) => {
+-                let zeros = self.shared().textures.first_moves.zeros(self, length)?;
+-                first.zeroed(zeros, &copies)
+-            }
+-            None if clear => first.cleared(),
+-            None => first,
+-        };
+-        if !(held && in_general) {
++        if !(held && in_general) && !(skip_pool_rezero && patterned.is_none()) {
++            let first = match patterned {
++                Some(patterned) => first.patterned(patterned),
++                None => first,
++            };
++            // Dropping `image` on failure releases everything above.
++            let first = match zero {
++                Some((length, copies)) => {
++                    let zeros = self.shared().textures.first_moves.zeros(self, length)?;
++                    first.zeroed(zeros, &copies)
++                }
++                None if clear => first.cleared(),
++                None => first,
++            };
+             *lock(&image.first_move) = Some(first);
+         }
+         if poolable {
