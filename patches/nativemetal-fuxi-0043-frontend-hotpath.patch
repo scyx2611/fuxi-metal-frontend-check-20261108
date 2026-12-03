@@ -1,0 +1,256 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 999735a..5b28482 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1531,10 +1531,46 @@ static void notified(void *context,uint64_t value) {
+ @property(nonatomic) MTLResourceOptions options;
+ @property(nonatomic) MTLHeapType heapType;
+ @end
+-@interface NBEncoder : NBObject
++@interface NBEncoder : NBObject {
++@public
++ NmbEncoder *_handle;
++ NBCommandBuffer *_commandBuffer;
++ void *fuxiOwnedCache[8];
++ uint8_t fuxiOwnedCursor;
++ void *fuxiSurfaceCache[8];
++ uint8_t fuxiSurfaceCursor;
++}
+ @property(nonatomic) NmbEncoder *handle;
+ @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
+ @end
++static inline bool fuxiIsClassFast(id obj,Class cls) {
++ return obj && (object_getClass(obj)==cls || [obj isKindOfClass:cls]);
++}
++static inline void fuxiTrackOwner(NBEncoder *enc,id obj) {
++ void *ptr=(__bridge void *)obj;
++ for(uint8_t k=0;k<8;k++) {
++  if(enc->fuxiOwnedCache[k]==ptr)return;
++ }
++ uint8_t slot=enc->fuxiOwnedCursor & 7u;
++ enc->fuxiOwnedCache[slot]=ptr;
++ enc->fuxiOwnedCursor=(uint8_t)((slot+1u) & 7u);
++ [enc->_commandBuffer.resourceOwners addObject:obj];
++}
++static inline void fuxiTrackSurface(NBEncoder *enc,id obj) {
++ void *ptr=(__bridge void *)obj;
++ for(uint8_t k=0;k<8;k++) {
++  if(enc->fuxiSurfaceCache[k]==ptr)return;
++ }
++ uint8_t slot=enc->fuxiSurfaceCursor & 7u;
++ enc->fuxiSurfaceCache[slot]=ptr;
++ enc->fuxiSurfaceCursor=(uint8_t)((slot+1u) & 7u);
++ [enc->_commandBuffer.surfaces addObject:obj];
++}
++static inline Class fuxiNBBufferClass() { static Class c=[NBBuffer class]; return c; }
++static inline Class fuxiNBTextureClass() { static Class c=[NBTexture class]; return c; }
++static inline Class fuxiNBSamplerClass() { static Class c=[NBSampler class]; return c; }
++static inline Class fuxiNBRenderPipelineClass() { static Class c=[NBRenderPipeline class]; return c; }
++static inline Class fuxiNBDepthStencilClass() { static Class c=[NBDepthStencil class]; return c; }
+ static void waitForResource(id resource) {
+  const uint64_t began=nowUs();
+  NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
+@@ -1574,18 +1610,22 @@ static void waitForResource(id resource) {
+ - (void)popDebugGroup { try { @try {} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ // Stage 0 compute, 1 vertex, 2 fragment (the bridge's numbering).
+ - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage { try { @try {
+- if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
+- if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
++ if(buffer) {
++  if(!fuxiIsClassFast(buffer,fuxiNBBufferClass())){[_commandBuffer refuse:@"foreign buffer"];return;}
++  fuxiTrackOwner(self,buffer);
++ }
+  [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage { try { @try {
+- if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
+- if(texture)[_commandBuffer.resourceOwners addObject:texture];
+- if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
++ if(texture) {
++  if(!fuxiIsClassFast(texture,fuxiNBTextureClass())){[_commandBuffer refuse:@"foreign texture"];return;}
++  fuxiTrackOwner(self,texture);
++  if([(NBTexture *)texture surface])fuxiTrackSurface(self,texture);
++ }
+  [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage { try { @try {
+- if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
++ if(sampler && !fuxiIsClassFast(sampler,fuxiNBSamplerClass())){[_commandBuffer refuse:@"foreign sampler"];return;}
+  [self check:nmb_encoder_set_sampler(_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage { try { @try {
+@@ -1604,15 +1644,16 @@ static void waitForResource(id resource) {
+ - (bool)collectResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count out:(std::vector<NmbResourceRef> &)out { try { @try {
+  if(count && !resources){[_commandBuffer refuse:@"null resources"];return false;}
+  out.clear();out.reserve(count);
++ Class bufCls=fuxiNBBufferClass(),texCls=fuxiNBTextureClass();
+  for(NSUInteger i=0;i<count;i++) {
+   id r=resources[i];
+   if(!r)continue;
+-  if([r isKindOfClass:[NBBuffer class]]) {
+-   [_commandBuffer.resourceOwners addObject:r];
++  if(fuxiIsClassFast(r,bufCls)) {
++   fuxiTrackOwner(self,r);
+    out.push_back({NMB_RESOURCE_BUFFER,[(NBBuffer *)r handle]});
+-  } else if([r isKindOfClass:[NBTexture class]]) {
+-   [_commandBuffer.resourceOwners addObject:r];
+-   if([(NBTexture *)r surface])[_commandBuffer.surfaces addObject:r];
++  } else if(fuxiIsClassFast(r,texCls)) {
++   fuxiTrackOwner(self,r);
++   if([(NBTexture *)r surface])fuxiTrackSurface(self,r);
+    out.push_back({NMB_RESOURCE_TEXTURE,[(NBTexture *)r handle]});
+   } else {
+    [_commandBuffer refuse:@"foreign resource"];
+@@ -1754,6 +1795,9 @@ static void waitForResource(id resource) {
+  uint8_t fuxiLoadWriteMask;
+  BOOL fuxiDrew;
+  BOOL fuxiContributedStoredSurface;
++ uint64_t fuxiCullMode;
++ uint64_t fuxiFrontWinding;
++ uint64_t fuxiTriangleFillMode;
+ }
+ - (BOOL)fuxiCurrentStoredSurface;
+ - (void)fuxiSyncStoredSurface;
+@@ -1764,7 +1808,7 @@ static void waitForResource(id resource) {
+         (self->fuxiDrew || (self->fuxiStoreSurfaceMask & self->fuxiLoadWriteMask)!=0);
+ }
+ - (void)fuxiSyncStoredSurface {
+- NBCommandBuffer *cb=self.commandBuffer;
++ NBCommandBuffer *cb=self->_commandBuffer;
+  if(!cb)return;
+  const BOOL next=[self fuxiCurrentStoredSurface];
+  if(next==self->fuxiContributedStoredSurface)return;
+@@ -1774,11 +1818,11 @@ static void waitForResource(id resource) {
+  [cb fuxiUpdateStoredSurface];
+ }
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state { try { @try {
+- if(!state){if(fuxiBlocked())return;[self.commandBuffer refuse:@"nil render pipeline"];return;}
+- if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
++ if(!state){if(fuxiBlocked())return;[self->_commandBuffer refuse:@"nil render pipeline"];return;}
++ if(!fuxiIsClassFast(state,fuxiNBRenderPipelineClass())){[self->_commandBuffer refuse:@"foreign render pipeline"];return;}
+  NmbRenderPipeline *pipelineHandle=[(NBRenderPipeline *)state handle];
+  if(!pipelineHandle && fuxiBlocked())return;
+- [self check:nmb_render_set_pipeline(self.handle,pipelineHandle) what:"setRenderPipelineState"];
++ [self check:nmb_render_set_pipeline(self->_handle,pipelineHandle) what:"setRenderPipelineState"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { try { @try {[self buffer:b offset:o index:i stage:1];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { try { @try {[self buffer:b offset:o index:i stage:2];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+@@ -1800,31 +1844,30 @@ static void waitForResource(id resource) {
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { try { @try {[self sampler:s index:i stage:1];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { try { @try {[self sampler:s index:i stage:2];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)setDepthStencilState:(id<MTLDepthStencilState>)state { try { @try {
+- if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
+- [self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"];
++ if(state && !fuxiIsClassFast(state,fuxiNBDepthStencilClass())){[self->_commandBuffer refuse:@"foreign depth/stencil state"];return;}
++ [self check:nmb_render_set_depth_stencil(self->_handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)setViewport:(MTLViewport)v { try { @try {
+  const double values[6]={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+- [self check:nmb_render_set_viewport(self.handle,values) what:"setViewport"];
++ [self check:nmb_render_set_viewport(self->_handle,values) what:"setViewport"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)setScissorRect:(MTLScissorRect)r { try { @try {
+  const uint64_t values[4]={r.x,r.y,r.width,r.height};
+- [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
++ [self check:nmb_render_set_scissor(self->_handle,values) what:"setScissorRect"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ // The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
+ - (void)raster { try { @try {
+- NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
+- [self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"];
++ [self check:nmb_render_set_raster(self->_handle,self->fuxiCullMode,self->fuxiFrontWinding,self->fuxiTriangleFillMode) what:"raster state"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+-- (void)setCullMode:(MTLCullMode)m { try { @try {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+-- (void)setFrontFacingWinding:(MTLWinding)w { try { @try {objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+-- (void)setTriangleFillMode:(MTLTriangleFillMode)f { try { @try {objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
++- (void)setCullMode:(MTLCullMode)m { try { @try {self->fuxiCullMode=(uint64_t)m;[self raster];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
++- (void)setFrontFacingWinding:(MTLWinding)w { try { @try {self->fuxiFrontWinding=(uint64_t)w;[self raster];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
++- (void)setTriangleFillMode:(MTLTriangleFillMode)f { try { @try {self->fuxiTriangleFillMode=(uint64_t)f;[self raster];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp { try { @try {
+- [self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"];
++ [self check:nmb_render_set_depth_bias(self->_handle,bias,slope,clamp) what:"setDepthBias"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+-- (void)setLineWidth:(float)width { try { @try {[self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
++- (void)setLineWidth:(float)width { try { @try {[self check:nmb_render_set_line_width(self->_handle,width) what:"setLineWidth"];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset { try { @try {
+- [self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"];
++ [self check:nmb_render_set_visibility_mode(self->_handle,mode,offset) what:"setVisibilityResultMode"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si { try { @try {
+  [self texture:t index:ti stage:2];[self sampler:s index:si stage:2];
+@@ -1837,18 +1880,18 @@ static void waitForResource(id resource) {
+ - (void)setTileBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { try { @try {(void)p;(void)n;(void)i;[self.commandBuffer refuse:@"tile shaders are not supported"];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)dispatchThreadsPerTile:(MTLSize)size { try { @try {(void)size;[self.commandBuffer refuse:@"tile shaders are not supported"];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)dispatchThreadsPerTile:(MTLSize)size inRegion:(MTLRegion)region { try { @try {(void)size;(void)region;[self.commandBuffer refuse:@"tile shaders are not supported"];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+-- (void)setStencilReferenceValue:(uint32_t)v { try { @try {[self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
++- (void)setStencilReferenceValue:(uint32_t)v { try { @try {[self check:nmb_render_set_stencil_reference(self->_handle,v,v) what:"setStencilReferenceValue"];} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { try { @try {
+- [self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"];
++ [self check:nmb_render_set_stencil_reference(self->_handle,f,b) what:"setStencilReferenceValues"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a { try { @try {
+- const float c[4]={r,g,b,a};[self check:nmb_render_set_blend_color(self.handle,c) what:"setBlendColor"];
+-} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
++ const float c[4]={r,g,b,a};[self check:nmb_render_set_blend_color(self->_handle,c) what:"setBlendColor"];
++} @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b { try { @try {
+  if(!self->fuxiDrew){self->fuxiDrew=YES;[self fuxiSyncStoredSurface];}
+  if(fuxiIsTelemetryClient()){gMapsDraws.fetch_add(1,std::memory_order_relaxed);if(self->fuxiSurfaceMask!=0)gMapsSurfPassDraws++;}
+- gDraws++;self.commandBuffer->encodedWork.draws++;
+- [self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
++ gDraws++;self->_commandBuffer->encodedWork.draws++;
++ [self check:nmb_render_draw(self->_handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i { try { @try {
+  [self drawPrimitives:t vertexStart:s vertexCount:n instanceCount:i baseInstance:0];
+@@ -1858,12 +1901,12 @@ static void waitForResource(id resource) {
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi { try { @try {
+- if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
+- [self.commandBuffer.resourceOwners addObject:b];
++ if(!fuxiIsClassFast(b,fuxiNBBufferClass())){[self->_commandBuffer refuse:@"foreign index buffer"];return;}
++ fuxiTrackOwner(self,b);
+  if(!self->fuxiDrew){self->fuxiDrew=YES;[self fuxiSyncStoredSurface];}
+  if(fuxiIsTelemetryClient()){gMapsDraws.fetch_add(1,std::memory_order_relaxed);if(self->fuxiSurfaceMask!=0)gMapsSurfPassDraws++;}
+- gDraws++;self.commandBuffer->encodedWork.draws++;
+- [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
++ gDraws++;self->_commandBuffer->encodedWork.draws++;
++ [self check:nmb_render_draw_indexed(self->_handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} catch(...){fuxiFailure("NativeMetal C++ exception");throw;} }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i { try { @try {
+@@ -1959,23 +2002,23 @@ static void waitForResource(id resource) {
+  [self check:nmb_render_set_store_action_options(self.handle,2,0,(uint64_t)options) what:"setStencilStoreActionOptions"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} }
+ - (void)drawPrimitives:(MTLPrimitiveType)t indirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o { try { @try {
+- if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign indirect buffer"];return;}
+- [self.commandBuffer.resourceOwners addObject:b];
++ if(!fuxiIsClassFast(b,fuxiNBBufferClass())){[self->_commandBuffer refuse:@"foreign indirect buffer"];return;}
++ fuxiTrackOwner(self,b);
+  if(!self->fuxiDrew){self->fuxiDrew=YES;[self fuxiSyncStoredSurface];}
+  if(fuxiIsTelemetryClient()){gMapsDraws.fetch_add(1,std::memory_order_relaxed);if(self->fuxiSurfaceMask!=0)gMapsSurfPassDraws++;}
+- gDraws++;self.commandBuffer->encodedWork.draws++;
+- [self check:nmb_render_draw_indirect(self.handle,t,[(NBBuffer *)b handle],o) what:"drawPrimitives:indirectBuffer:"];
++ gDraws++;self->_commandBuffer->encodedWork.draws++;
++ [self check:nmb_render_draw_indirect(self->_handle,t,[(NBBuffer *)b handle],o) what:"drawPrimitives:indirectBuffer:"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)io
+                 indirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o { try { @try {
+- if(![(id)ib isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
+- if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign indirect buffer"];return;}
+- [self.commandBuffer.resourceOwners addObject:ib];
+- [self.commandBuffer.resourceOwners addObject:b];
++ if(!fuxiIsClassFast(ib,fuxiNBBufferClass())){[self->_commandBuffer refuse:@"foreign index buffer"];return;}
++ if(!fuxiIsClassFast(b,fuxiNBBufferClass())){[self->_commandBuffer refuse:@"foreign indirect buffer"];return;}
++ fuxiTrackOwner(self,ib);
++ fuxiTrackOwner(self,b);
+  if(!self->fuxiDrew){self->fuxiDrew=YES;[self fuxiSyncStoredSurface];}
+  if(fuxiIsTelemetryClient()){gMapsDraws.fetch_add(1,std::memory_order_relaxed);if(self->fuxiSurfaceMask!=0)gMapsSurfPassDraws++;}
+- gDraws++;self.commandBuffer->encodedWork.draws++;
+- [self check:nmb_render_draw_indexed_indirect(self.handle,t,k,[(NBBuffer *)ib handle],io,[(NBBuffer *)b handle],o) what:"drawIndexedPrimitives:indirectBuffer:"];
++ gDraws++;self->_commandBuffer->encodedWork.draws++;
++ [self check:nmb_render_draw_indexed_indirect(self->_handle,t,k,[(NBBuffer *)ib handle],io,[(NBBuffer *)b handle],o) what:"drawIndexedPrimitives:indirectBuffer:"];
+ } @catch(NSException *e){fuxiFailure(e.reason.UTF8String);@throw;} } catch(const std::exception &e){fuxiFailure(e.what());throw;} }
+ - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u { try { @try {
+  id<MTLResource> __unsafe_unretained one[1]={r};

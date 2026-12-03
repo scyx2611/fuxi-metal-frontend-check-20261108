@@ -1,0 +1,840 @@
+diff --git a/crates/metal2vulkan-runtime/src/argument_table.rs b/crates/metal2vulkan-runtime/src/argument_table.rs
+index 51926b8..5abaf37 100644
+--- a/crates/metal2vulkan-runtime/src/argument_table.rs
++++ b/crates/metal2vulkan-runtime/src/argument_table.rs
+@@ -37,6 +37,7 @@ use metal2vulkan::pipeline::{
+ };
+ use std::any::Any;
+ use std::collections::{BTreeMap, BTreeSet};
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex};
+ 
+ /// Entries of a buffer table (`setBuffer:offset:atIndex:` and its stage forms).
+@@ -53,7 +54,6 @@ pub(super) const ATTRIBUTE_STRIDE_STATIC: u64 = u64::MAX;
+ pub(super) const INLINE_BYTES_LIMIT: u64 = 4096;
+ 
+ /// One stage's bound objects, by Metal index.
+-#[derive(Clone, Default)]
+ pub(super) struct ArgumentTable {
+     /// A compute encoder's table ([`ArgumentTable::compute`]): it holds buffers bound past their
+     /// length and takes an offset at an index with no buffer as no change (the module docs).
+@@ -82,6 +82,49 @@ pub(super) struct ArgumentTable {
+     pub(super) bytes: BTreeMap<u32, InlineBytes>,
+     /// What the table bound as an encoder's core last retained it ([`retain`](Self::retain)).
+     retained: Retained,
++    /// Generation bumped whenever `buffers`, `textures`, `samplers`, or `function_tables` changes.
++    bind_gen: u64,
++    /// Non-zero `core.id().wrapping_add(1)` and `bind_gen` of the last completed [`retain`].
++    last_retained_core: AtomicU64,
++    last_retained_gen: AtomicU64,
++}
++
++impl Default for ArgumentTable {
++    fn default() -> Self {
++        Self {
++            compute: false,
++            buffers: BTreeMap::new(),
++            function_tables: BTreeMap::new(),
++            null_tables: BTreeSet::new(),
++            attribute_strides: BTreeMap::new(),
++            textures: BTreeMap::new(),
++            samplers: BTreeMap::new(),
++            bytes: BTreeMap::new(),
++            retained: Retained::default(),
++            bind_gen: 0,
++            last_retained_core: AtomicU64::new(0),
++            last_retained_gen: AtomicU64::new(u64::MAX),
++        }
++    }
++}
++
++impl Clone for ArgumentTable {
++    fn clone(&self) -> Self {
++        Self {
++            compute: self.compute,
++            buffers: self.buffers.clone(),
++            function_tables: self.function_tables.clone(),
++            null_tables: self.null_tables.clone(),
++            attribute_strides: self.attribute_strides.clone(),
++            textures: self.textures.clone(),
++            samplers: self.samplers.clone(),
++            bytes: self.bytes.clone(),
++            retained: self.retained.clone(),
++            bind_gen: self.bind_gen,
++            last_retained_core: AtomicU64::new(0),
++            last_retained_gen: AtomicU64::new(u64::MAX),
++        }
++    }
+ }
+ 
+ /// The core an argument table was last retained into ([`EncoderCore::id`]) and the objects it
+@@ -309,13 +352,22 @@ impl ArgumentTable {
+                 self.buffers.insert(index, (buffer.clone(), offset));
+             }
+             None => {
+-                self.buffers.remove(&index);
++                if !self.buffers.is_empty() {
++                    self.buffers.remove(&index);
++                }
+             }
+         }
+         set_entry(&mut self.attribute_strides, index, stride);
+-        self.function_tables.remove(&index);
+-        self.null_tables.remove(&index);
+-        self.bytes.remove(&index);
++        if !self.function_tables.is_empty() {
++            self.function_tables.remove(&index);
++        }
++        if !self.null_tables.is_empty() {
++            self.null_tables.remove(&index);
++        }
++        if !self.bytes.is_empty() {
++            self.bytes.remove(&index);
++        }
++        self.bind_gen = self.bind_gen.wrapping_add(1);
+         Ok(())
+     }
+ 
+@@ -364,9 +416,18 @@ impl ArgumentTable {
+                 buffer.map(|buffer| (buffer.clone(), offset)),
+             );
+             set_entry(&mut self.attribute_strides, index, stride);
+-            self.function_tables.remove(&index);
+-            self.null_tables.remove(&index);
+-            self.bytes.remove(&index);
++            if !self.function_tables.is_empty() {
++                self.function_tables.remove(&index);
++            }
++            if !self.null_tables.is_empty() {
++                self.null_tables.remove(&index);
++            }
++            if !self.bytes.is_empty() {
++                self.bytes.remove(&index);
++            }
++        }
++        if !buffers.is_empty() {
++            self.bind_gen = self.bind_gen.wrapping_add(1);
+         }
+         Ok(())
+     }
+@@ -432,9 +493,14 @@ impl ArgumentTable {
+         }
+         if self.function_tables.remove(&index).is_some() {
+             // The table reads as the null table until the index is bound again.
+-            self.buffers.remove(&index);
+-            self.attribute_strides.remove(&index);
++            if !self.buffers.is_empty() {
++                self.buffers.remove(&index);
++            }
++            if !self.attribute_strides.is_empty() {
++                self.attribute_strides.remove(&index);
++            }
+             self.null_tables.insert(index);
++            self.bind_gen = self.bind_gen.wrapping_add(1);
+             return Ok(());
+         }
+         let compute = self.compute;
+@@ -486,10 +552,18 @@ impl ArgumentTable {
+             .state()
+             .uploads
+             .upload(core.device(), bytes, padded)?;
+-        self.buffers.remove(&index);
+-        self.attribute_strides.remove(&index);
+-        self.function_tables.remove(&index);
+-        self.null_tables.remove(&index);
++        if !self.buffers.is_empty() && self.buffers.remove(&index).is_some() {
++            self.bind_gen = self.bind_gen.wrapping_add(1);
++        }
++        if !self.attribute_strides.is_empty() {
++            self.attribute_strides.remove(&index);
++        }
++        if !self.function_tables.is_empty() {
++            self.function_tables.remove(&index);
++        }
++        if !self.null_tables.is_empty() {
++            self.null_tables.remove(&index);
++        }
+         self.bytes.insert(
+             index,
+             InlineBytes {
+@@ -522,6 +596,9 @@ impl ArgumentTable {
+         for (texture, index) in textures.iter().zip(first..) {
+             set_entry(&mut self.textures, index, texture.cloned());
+         }
++        if !textures.is_empty() {
++            self.bind_gen = self.bind_gen.wrapping_add(1);
++        }
+         Ok(())
+     }
+ 
+@@ -554,6 +631,9 @@ impl ArgumentTable {
+                 sampler.map(|sampler| (sampler.clone(), clamp)),
+             );
+         }
++        if !samplers.is_empty() {
++            self.bind_gen = self.bind_gen.wrapping_add(1);
++        }
+         Ok(())
+     }
+ 
+@@ -579,9 +659,18 @@ impl ArgumentTable {
+                 table.map(|table| (table.words().clone(), 0)),
+             );
+             set_entry(&mut self.function_tables, index, table.cloned());
+-            self.attribute_strides.remove(&index);
+-            self.null_tables.remove(&index);
+-            self.bytes.remove(&index);
++            if !self.attribute_strides.is_empty() {
++                self.attribute_strides.remove(&index);
++            }
++            if !self.null_tables.is_empty() {
++                self.null_tables.remove(&index);
++            }
++            if !self.bytes.is_empty() {
++                self.bytes.remove(&index);
++            }
++        }
++        if !tables.is_empty() {
++            self.bind_gen = self.bind_gen.wrapping_add(1);
+         }
+         Ok(())
+     }
+@@ -746,10 +835,15 @@ impl ArgumentTable {
+             bound
+         });
+         for (&index, (buffer, offset)) in &self.buffers {
+-            if self.bytes.contains_key(&index) || self.reads_unbound(read, index) {
++            debug_assert!(!self.bytes.contains_key(&index));
++            if self.reads_unbound(read, index) {
+                 continue;
+             }
+-            let stride = self.attribute_strides.get(&index).copied();
++            let stride = if self.attribute_strides.is_empty() {
++                None
++            } else {
++                self.attribute_strides.get(&index).copied()
++            };
+             if let Some(bound) = bound_buffer(buffer, *offset, stride) {
+                 reshape.slot(&mut kept.buffers, index, bound, BoundBuffer::shape);
+             }
+@@ -918,6 +1012,16 @@ impl ArgumentTable {
+         buffers.chain(textures).chain(samplers)
+     }
+ 
++    /// Whether the stage table has no bound buffers, textures, samplers, function tables, or
++    /// inline bytes.
++    pub(super) fn is_empty(&self) -> bool {
++        self.buffers.is_empty()
++            && self.textures.is_empty()
++            && self.samplers.is_empty()
++            && self.function_tables.is_empty()
++            && self.bytes.is_empty()
++    }
++
+     /// Hold everything bound until `core`'s command buffer completes: a command uses it, and
+     /// the command buffer lists it among its used resources (`used_resources.rs`). Once while it
+     /// binds the same objects: where `core` retained the table before and it binds exactly the
+@@ -927,11 +1031,23 @@ impl ArgumentTable {
+     /// the rest, each by another reference to it (`retained.rs`): its last first, so they go in
+     /// the table's order, as one hold of them all went.
+     pub(super) fn retain(&self, core: &mut EncoderCore) {
++        if self.buffers.is_empty() && self.textures.is_empty() && self.samplers.is_empty() {
++            return;
++        }
++        let core_tag = core.id().wrapping_add(1);
++        if core_tag != 0
++            && self.last_retained_core.load(Ordering::Relaxed) == core_tag
++            && self.last_retained_gen.load(Ordering::Relaxed) == self.bind_gen
++        {
++            return;
++        }
+         let mut retained = lock(&self.retained.0);
+         let RetainedBy { core: by, bound } = &mut *retained;
+         let same_core = *by == Some(core.id());
+         let now = self.bound().map(|(slot, object)| (slot, object.address()));
+         if same_core && bound.iter().copied().eq(now) {
++            self.last_retained_core.store(core_tag, Ordering::Relaxed);
++            self.last_retained_gen.store(self.bind_gen, Ordering::Relaxed);
+             return;
+         }
+         let keys = self.buffers.values().map(|(b, _)| b.identity().key);
+@@ -949,6 +1065,29 @@ impl ArgumentTable {
+         bound.clear();
+         bound.extend(self.bound().map(|(slot, object)| (slot, object.address())));
+         *by = Some(core.id());
++        self.last_retained_core.store(core_tag, Ordering::Relaxed);
++        self.last_retained_gen.store(self.bind_gen, Ordering::Relaxed);
+         core.device().shared().counts.argument_table_retained();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn argument_table_empty_and_clone_resets_retain_fastpath() {
++        let mut table = ArgumentTable::default();
++        assert!(table.is_empty());
++        assert!(ArgumentTable::compute().is_empty());
++        assert_eq!(table.bind_gen, 0);
++        table.bind_gen = 7;
++        table.last_retained_core.store(42, Ordering::Relaxed);
++        table.last_retained_gen.store(7, Ordering::Relaxed);
++
++        let cloned = table.clone();
++        assert_eq!(cloned.bind_gen, 7);
++        assert_eq!(cloned.last_retained_core.load(Ordering::Relaxed), 0);
++        assert_eq!(cloned.last_retained_gen.load(Ordering::Relaxed), u64::MAX);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index e61895c..1984836 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -4452,6 +4452,14 @@ impl RenderCommandEncoder {
+             (Stage::Object, pass_start.or(Stage::Object, &self.object)),
+             (Stage::Mesh, pass_start.or(Stage::Mesh, &self.mesh)),
+         ] {
++            if table.is_empty()
++                && state
++                    .stages
++                    .get(&stage)
++                    .is_none_or(|kept| kept.buffers.is_empty() && kept.textures.is_empty() && kept.samplers.is_empty())
++            {
++                continue;
++            }
+             let kept = state.stages.entry(stage).or_default();
+             table.refresh_reading(kept, (stage, interface), maps, &mut reshape);
+         }
+@@ -6932,10 +6940,13 @@ impl RenderCommandEncoder {
+             variant.first_use(made, specialization, &formats);
+         }
+         crate::fuxi_census::mark(crate::fuxi_census::Mark::Pipeline);
+-        let mut bound = {
++        let objects = Arc::clone(variant.objects());
++        let (mut bound, set) = {
+             let mut state = self.core.command_buffer().state();
+             let memo = Some(&mut self.bind_memo);
+-            binding::bind(call, &device, &mut state, &plan, &command, &tables, memo)?
++            let bound = binding::bind(call, &device, &mut state, &plan, &command, &tables, memo)?;
++            let set = objects.set_zero(&mut state.descriptors)?;
++            (bound, set)
+         };
+         // The draw's push bytes, filled in place.
+         let push = binding::push_writes(std::mem::take(&mut commands.push_constants), &bound.holes)?;
+@@ -6954,7 +6965,6 @@ impl RenderCommandEncoder {
+             true => std::slice::from_ref(&push),
+             false => &amplified[..],
+         };
+-        let objects = Arc::clone(variant.objects());
+         // Set 0 per draw; set 1 the device's (written below, once nothing refuses).
+         let mut writes = bound.writes;
+         let heap_writes: Vec<_> = if writes.iter().any(|write| write.set > 0) {
+@@ -6962,7 +6972,6 @@ impl RenderCommandEncoder {
+         } else {
+             Vec::new()
+         };
+-        let set = objects.set_zero(&mut self.core.command_buffer().state().descriptors)?;
+         // SAFETY: the set was just allocated and no command uses it yet; every buffer, view
+         // and sampler written is live (the command buffer retains them below, and a refusal
+         // leaves the set unused in its pool).
+@@ -7012,16 +7021,23 @@ impl RenderCommandEncoder {
+         // The draw's steps before the pass (its copies, its index bounds or rewrite pass) read
+         // what an earlier draw or tile dispatch of the encoder wrote behind a memory barrier: they
+         // record before the draw's render pass instance instead, which follows the writer's.
+-        let before_instance = !self.replaying && {
+-            let reads: Vec<Use<ResourceKey>> = index
+-                .into_iter()
+-                .chain(indirect)
+-                .filter_map(DrawSource::copy_reads)
+-                .chain(bounds.iter().flat_map(|pass| pass.uses().iter().cloned()))
+-                .chain(rewrite.iter().flat_map(|pass| pass.uses().iter().cloned()))
+-                .collect();
+-            self.core.uses().written(&reads) && !self.unordered.written(&reads)
+-        };
++        let before_instance = !self.replaying
++            && (index.is_some()
++                || indirect.is_some()
++                || bounds.is_some()
++                || rewrite.is_some())
++            && {
++                let reads: Vec<Use<ResourceKey>> = index
++                    .into_iter()
++                    .chain(indirect)
++                    .filter_map(DrawSource::copy_reads)
++                    .chain(bounds.iter().flat_map(|pass| pass.uses().iter().cloned()))
++                    .chain(rewrite.iter().flat_map(|pass| pass.uses().iter().cloned()))
++                    .collect();
++                !reads.is_empty()
++                    && self.core.uses().written(&reads)
++                    && !self.unordered.written(&reads)
++            };
+         // An emulated mesh draw's dispatch, which reads what an earlier draw or tile dispatch of
+         // the encoder wrote behind a memory barrier, or writes what one read or wrote, records
+         // before the draw's render pass instance too.
+@@ -7075,7 +7091,7 @@ impl RenderCommandEncoder {
+                 })
+                 .collect()
+         };
+-        let work = self.replaying && !(empty || culled);
++        let work = self.replaying && !(empty || culled) && !mesh_uses.is_empty();
+         let after_geometry = work && earlier(&mesh_uses, GEOMETRY_DRAW_STAGES);
+         let reads_fragments = work && earlier(&only(true), FRAGMENT_DRAW_STAGES);
+         let writes_fragments = work && earlier(&only(false), FRAGMENT_DRAW_STAGES);
+@@ -7083,12 +7099,16 @@ impl RenderCommandEncoder {
+             return Err(Error::NotImplemented(RuntimeGap::IndirectRenderCommands));
+         }
+         // A scan reads Metal's arguments where the draw reads them, after their copy.
+-        let mesh_before = match self.replaying {
+-            true => after_geometry,
+-            false => {
+-                (self.core.uses().written(&mesh_uses) && !self.unordered.written(&mesh_uses))
+-                    || self.core.uses().accessed(&mesh_uses)
+-                    || before_instance
++        let mesh_before = if mesh_uses.is_empty() {
++            before_instance
++        } else {
++            match self.replaying {
++                true => after_geometry,
++                false => {
++                    (self.core.uses().written(&mesh_uses) && !self.unordered.written(&mesh_uses))
++                        || self.core.uses().accessed(&mesh_uses)
++                        || before_instance
++                }
+             }
+         };
+         let stages = uses
+@@ -7878,11 +7898,12 @@ impl RenderCommandEncoder {
+         // reads and writes beside the codes (`render/extended_shadow.rs`); its interlocked
+         // colors are the others.
+         let mut shadows = self.extended_shadows_bound();
+-        let mut interlocked: BTreeSet<u32> = self
+-            .interlocked_colors(pipeline)
+-            .difference(&shadows)
+-            .copied()
+-            .collect();
++        let interlocked_raw = self.interlocked_colors(pipeline);
++        let mut interlocked: BTreeSet<u32> = if interlocked_raw.is_empty() || shadows.is_empty() {
++            interlocked_raw
++        } else {
++            interlocked_raw.difference(&shadows).copied().collect()
++        };
+         let interface = &pipeline.base().interface;
+         loop {
+             let mut reshape = self.refresh_bind_state(
+@@ -7915,8 +7936,16 @@ impl RenderCommandEncoder {
+                 None => self.state.depth_stencil_descriptor(),
+             };
+             reshape.field(&mut state.depth_stencil, depth_stencil);
+-            let stored: BTreeSet<u32> = interlocked.union(&shadows).copied().collect();
+-            let tests = self.fragment_tests(pipeline, &state.depth_stencil, &stored);
++            let tests = if interlocked.is_empty() && shadows.is_empty() {
++                self.fragment_tests(pipeline, &state.depth_stencil, &interlocked)
++            } else if shadows.is_empty() {
++                self.fragment_tests(pipeline, &state.depth_stencil, &interlocked)
++            } else if interlocked.is_empty() {
++                self.fragment_tests(pipeline, &state.depth_stencil, &shadows)
++            } else {
++                let stored: BTreeSet<u32> = interlocked.union(&shadows).copied().collect();
++                self.fragment_tests(pipeline, &state.depth_stencil, &stored)
++            };
+             reshape.field(&mut state.fragment_tests, tests);
+             let tiles = settings.tiles.map(|(tile, area)| {
+                 let memory = self
+diff --git a/crates/metal2vulkan-runtime/src/render_target.rs b/crates/metal2vulkan-runtime/src/render_target.rs
+index 6339525..32c4d9f 100644
+--- a/crates/metal2vulkan-runtime/src/render_target.rs
++++ b/crates/metal2vulkan-runtime/src/render_target.rs
+@@ -547,14 +547,30 @@ impl Drop for RenderPassObject {
+     }
+ }
+ 
+-/// A `VkFramebuffer` the runtime made, destroyed with its last holder.
++/// A `VkFramebuffer` the runtime made, destroyed with its last holder (or with its image where
++/// [`Owner::Device`] keeps a single-attachment framebuffer).
+ pub(super) struct FramebufferObject {
+     device: Device,
+     pub(super) raw: vk::Framebuffer,
++    owner: Owner,
++}
++
++impl FramebufferObject {
++    /// A holder of `raw`, a framebuffer an image keeps until it drops or swaps its views.
++    fn kept(device: &Device, raw: vk::Framebuffer) -> FramebufferObject {
++        FramebufferObject {
++            device: device.clone(),
++            raw,
++            owner: Owner::Device,
++        }
++    }
+ }
+ 
+ impl Drop for FramebufferObject {
+     fn drop(&mut self) {
++        if self.owner == Owner::Device {
++            return;
++        }
+         // As for `RenderPassObject`.
+         let Some(_busy) = exit_guard::enter() else {
+             return;
+@@ -1558,6 +1574,21 @@ pub(super) fn framebuffer(
+     } else {
+         1
+     };
++    if pass.owner == Owner::Device && attachments.len() == 1 && layout.depth_stencil.is_none() {
++        let mut color_targets = layout.colors.iter().flatten();
++        if let (Some(color), None) = (color_targets.next(), color_targets.next()) {
++            if subpass_resolve(Some(color)).is_none() && subpass_step(layout).is_none() {
++                if let Some(raw) = color.target.texture.single_attachment_framebuffer(
++                    pass.raw,
++                    attachments[0],
++                    layout.extent,
++                    layers,
++                )? {
++                    return Ok(FramebufferObject::kept(device, raw));
++                }
++            }
++        }
++    }
+     made_framebuffer(device, pass, &attachments, layout.extent, layers)
+ }
+ 
+@@ -1594,6 +1625,7 @@ fn made_framebuffer(
+     Ok(FramebufferObject {
+         device: device.clone(),
+         raw,
++        owner: Owner::Holders,
+     })
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index c4d2b10..c6e2142 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -554,8 +554,9 @@ struct Image {
+     allow_gpu_optimized_contents: bool,
+     identity: Identity,
+     /// The `VkImageView`s bindings of the image's textures needed (`binding_view.rs`), made at
+-    /// their first bind. A finite set per image: its view types, formats and level ranges.
+-    views: Mutex<HashMap<VkView, vk::ImageView>>,
++    /// their first bind, and single-attachment `VkFramebuffer`s keyed by `(renderPass, view,
++    /// extent, layers)`. A finite set per image: its view types, formats and level ranges.
++    views: Mutex<ImageViews>,
+     /// The image's depth twin: a `D32_SFLOAT` image of the same texels, which the views a
+     /// comparison reads present, for an `R32_SFLOAT` image holding a `Depth32Float` texture.
+     twin: Option<Box<Image>>,
+@@ -675,11 +676,19 @@ impl Raw {
+ 
+ /// A `VkImage` and views of it that go when this does: a heap texture's image re-made over a
+ /// rebind's new pages until it is swapped in, then the image and views it replaced, which the
++/// One `VkImage`'s cached views and single-attachment framebuffers (`Image::views`).
++#[derive(Default)]
++struct ImageViews {
++    views: HashMap<VkView, vk::ImageView>,
++    single_fbs: HashMap<(vk::RenderPass, vk::ImageView, [u32; 2], u32), vk::Framebuffer>,
++}
++
+ /// old pages keep until the last command buffer that used them completed (`rebind.rs`).
+ pub(super) struct ImageObjects {
+     device: Device,
+     raw: vk::Image,
+     views: Vec<vk::ImageView>,
++    fbs: Vec<vk::Framebuffer>,
+     /// What becomes of `raw` as this goes.
+     raw_goes: RawGoes,
+     /// The dedicated import `raw` is bound to, an image over dma-buf pages (`dma_buf.rs`): freed
+@@ -696,8 +705,11 @@ impl Drop for ImageObjects {
+         let raw = self.device.shared().vk();
+         // SAFETY: no pending command buffer uses them: one that used the image before it was
+         // swapped out holds the pages that keep them until it completed, and a new image no
+-        // command has used yet.
++        // command has used yet. Framebuffers reference the views, so destroy them first.
+         unsafe {
++            for &fb in &self.fbs {
++                release::object(raw, fb);
++            }
+             for &view in &self.views {
+                 release::object(raw, view);
+             }
+@@ -883,6 +895,7 @@ impl ImageObjects {
+             device: device.clone(),
+             raw,
+             views: Vec::new(),
++            fbs: Vec::new(),
+             raw_goes: RawGoes::Destroyed,
+             import: None,
+         }
+@@ -896,6 +909,7 @@ impl ImageObjects {
+             device: device.clone(),
+             raw,
+             views: Vec::new(),
++            fbs: Vec::new(),
+             raw_goes: RawGoes::Destroyed,
+             import: Some(import),
+         }
+@@ -993,7 +1007,7 @@ impl Image {
+     /// image's plan by the caller.
+     fn view(&self, view: &VkView) -> Result<vk::ImageView, Error> {
+         let mut views = lock(&self.views);
+-        if let Some(&raw) = views.get(view) {
++        if let Some(&raw) = views.views.get(view) {
+             return Ok(raw);
+         }
+         // A device that reinterprets no image's components makes no view that would
+@@ -1032,10 +1046,45 @@ impl Image {
+         // every usage of the plan and the read image every one but `STORAGE`.
+         let raw =
+             unsafe { self.device.shared().vk().create_image_view(&info, None) }.map_err(vulkan)?;
+-        views.insert(*view, raw);
++        views.views.insert(*view, raw);
+         Ok(raw)
+     }
+ 
++    /// A cached single-attachment `VkFramebuffer` for `(pass, view, extent, layers)` when `view`
++    /// currently belongs to `self.views` and cache cardinality is below 16; kept with `self` and
++    /// destroyed before its views in [`Image::drop`] / [`ImageObjects::drop`].
++    fn single_attachment_framebuffer(
++        &self,
++        pass: vk::RenderPass,
++        view: vk::ImageView,
++        [width, height]: [u32; 2],
++        layers: u32,
++    ) -> Result<Option<vk::Framebuffer>, Error> {
++        static NO_FB_CACHE: OnceLock<bool> = OnceLock::new();
++        if *NO_FB_CACHE
++            .get_or_init(|| std::env::var_os("FUXI_M2V_NO_FB_CACHE").is_some_and(|v| v == "1"))
++        {
++            return Ok(None);
++        }
++        let mut views = lock(&self.views);
++        let key = (pass, view, [width, height], layers);
++        if let Some(&fb) = views.single_fbs.get(&key) {
++            return Ok(Some(fb));
++        }
++        if !views.views.values().any(|&v| v == view) || views.single_fbs.len() >= 16 {
++            return Ok(None);
++        }
++        let info = vk::FramebufferCreateInfo::default()
++            .render_pass(pass)
++            .attachments(std::slice::from_ref(&view))
++            .width(width)
++            .height(height)
++            .layers(layers);
++        let raw = unsafe { crate::creation::framebuffer(self.device.shared().vk(), &info) }?;
++        views.single_fbs.insert(key, raw);
++        Ok(Some(raw))
++    }
++
+     /// Exchange the image's `VkImage` and views with `objects`'s: the image is `objects`'s new
+     /// one from now on, with no views yet, and `objects` holds what it replaced. Under the views'
+     /// lock, so no view of the old image is made after.
+@@ -1045,7 +1094,12 @@ impl Image {
+         let (old, import) = self.raw.swap(objects.raw, objects.import.take());
+         objects.raw = old;
+         objects.import = import;
+-        objects.views.extend(views.drain().map(|(_, view)| view));
++        objects
++            .fbs
++            .extend(views.single_fbs.drain().map(|(_, fb)| fb));
++        objects
++            .views
++            .extend(views.views.drain().map(|(_, view)| view));
+         // A stand-in's read image swapped out goes as the stand-in's (an image in memory of its
+         // own swaps its own back instead, `present_own`).
+         if let Some(detached) = lock(&self.detached).take() {
+@@ -1157,7 +1211,8 @@ impl Image {
+         Some(ImageObjects {
+             device: self.device.clone(),
+             raw: old,
+-            views: views.drain().map(|(_, view)| view).collect(),
++            views: views.views.drain().map(|(_, view)| view).collect(),
++            fbs: views.single_fbs.drain().map(|(_, fb)| fb).collect(),
+             raw_goes,
+             import,
+         })
+@@ -1178,7 +1233,8 @@ impl Image {
+         Some(ImageObjects {
+             device: self.device.clone(),
+             raw: old,
+-            views: views.drain().map(|(_, view)| view).collect(),
++            views: views.views.drain().map(|(_, view)| view).collect(),
++            fbs: views.single_fbs.drain().map(|(_, fb)| fb).collect(),
+             raw_goes: RawGoes::WithStandIn(stand_in),
+             import,
+         })
+@@ -1212,7 +1268,11 @@ impl Drop for Image {
+         // An image presenting a stand-in destroys its own `VkImage` where it kept one, and
+         // never the stand-in's.
+         unsafe {
+-            for &view in lock(&self.views).values() {
++            let mut views = lock(&self.views);
++            for (_, fb) in views.single_fbs.drain() {
++                release::object(shared.vk(), fb);
++            }
++            for (_, view) in views.views.drain() {
+                 release::object(shared.vk(), view);
+             }
+         }
+@@ -1841,7 +1901,7 @@ impl Device {
+             options: ResourceOptions::new(StorageMode::Private, cache, hazard),
+             allow_gpu_optimized_contents: allow,
+             identity: Identity::new(hazard, false),
+-            views: Mutex::new(HashMap::new()),
++            views: Mutex::new(ImageViews::default()),
+             twin: None,
+             decoded: None,
+             form: Default::default(),
+@@ -1964,7 +2024,7 @@ impl Device {
+             options: ResourceOptions::new(StorageMode::Private, cache, hazard),
+             allow_gpu_optimized_contents,
+             identity: Identity::new(hazard, false),
+-            views: Mutex::new(HashMap::new()),
++            views: Mutex::new(ImageViews::default()),
+             twin: None,
+             decoded: None,
+             form: Default::default(),
+@@ -2587,7 +2647,7 @@ impl Device {
+                 tracked: texels.tracked(),
+                 ..texels.buffer.identity()
+             },
+-            views: Mutex::new(HashMap::new()),
++            views: Mutex::new(ImageViews::default()),
+             twin: None,
+             decoded: None,
+             form: Default::default(),
+@@ -2675,7 +2735,7 @@ impl Device {
+                 tracked: texels.tracked(),
+                 ..texels.buffer.identity()
+             },
+-            views: Mutex::new(HashMap::new()),
++            views: Mutex::new(ImageViews::default()),
+             twin: None,
+             decoded: None,
+             form: Default::default(),
+@@ -2811,7 +2871,7 @@ impl Device {
+             options,
+             allow_gpu_optimized_contents,
+             identity,
+-            views: Mutex::new(HashMap::new()),
++            views: Mutex::new(ImageViews::default()),
+             twin: None,
+             decoded: None,
+             form: Default::default(),
+@@ -3760,7 +3820,7 @@ impl Device {
+             options: descriptor.resource_options,
+             allow_gpu_optimized_contents: descriptor.allow_gpu_optimized_contents,
+             identity,
+-            views: Mutex::new(HashMap::new()),
++            views: Mutex::new(ImageViews::default()),
+             twin: None,
+             decoded: None,
+             form: Default::default(),
+@@ -5138,6 +5198,21 @@ impl Texture {
+         self.image()?.view(view)
+     }
+ 
++    /// A cached single-attachment `VkFramebuffer` owned by this texture's [`Storage::Image`]
++    /// when `view` is one of its own image views.
++    pub(super) fn single_attachment_framebuffer(
++        &self,
++        pass: vk::RenderPass,
++        view: vk::ImageView,
++        extent: [u32; 2],
++        layers: u32,
++    ) -> Result<Option<vk::Framebuffer>, Error> {
++        let Storage::Image(image) = &self.0.storage else {
++            return Ok(None);
++        };
++        image.single_attachment_framebuffer(pass, view, extent, layers)
++    }
++
+     /// The facts a binding plan reads of the texture.
+     pub(super) fn facts(&self) -> TextureFacts {
+         let mut facts = texture_facts(&self.0.record);
+@@ -6282,3 +6357,22 @@ struct HostCopy {
+     /// (`two_planes.rs`).
+     planes: bool,
+ }
++
++#[cfg(test)]
++mod single_fb_cache_tests {
++    use super::*;
++
++    #[test]
++    fn image_views_tracks_and_drains_single_fbs() {
++        let mut iv = ImageViews::default();
++        let pass = vk::RenderPass::from_raw(11);
++        let view = vk::ImageView::from_raw(22);
++        let fb = vk::Framebuffer::from_raw(33);
++        let key = (pass, view, [1080, 2400], 1);
++        iv.single_fbs.insert(key, fb);
++        assert_eq!(iv.single_fbs.get(&key).copied(), Some(fb));
++        let drained_fbs: Vec<_> = iv.single_fbs.drain().map(|(_, f)| f).collect();
++        assert_eq!(drained_fbs, vec![fb]);
++        assert!(iv.single_fbs.is_empty());
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture/heap.rs b/crates/metal2vulkan-runtime/src/texture/heap.rs
+index 2c9a671..924d673 100644
+--- a/crates/metal2vulkan-runtime/src/texture/heap.rs
++++ b/crates/metal2vulkan-runtime/src/texture/heap.rs
+@@ -179,7 +179,6 @@ use metal2vulkan::metal::{PixelFormat, TextureType, TextureUsage};
+ use metal2vulkan::vk::{
+     Format, FormatFeatureFlags2, ImageAspectFlags, ImageUsageFlags, SampleCountFlags,
+ };
+-use std::collections::HashMap;
+ use std::ptr::NonNull;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex};
+@@ -2089,7 +2088,7 @@ impl Device {
+             options: binding.options,
+             allow_gpu_optimized_contents: binding.allow_gpu_optimized_contents,
+             identity: binding.identity,
+-            views: Mutex::new(HashMap::new()),
++            views: Mutex::new(super::ImageViews::default()),
+             twin: None,
+             decoded: None,
+             form: Default::default(),
+@@ -2125,7 +2124,7 @@ impl Device {
+             options: binding.options,
+             allow_gpu_optimized_contents: binding.allow_gpu_optimized_contents,
+             identity: binding.identity,
+-            views: Mutex::new(HashMap::new()),
++            views: Mutex::new(super::ImageViews::default()),
+             twin: None,
+             decoded: None,
+             form: Default::default(),
+diff --git a/crates/metal2vulkan-runtime/src/texture/storage_form.rs b/crates/metal2vulkan-runtime/src/texture/storage_form.rs
+index aafa153..f5bfe9a 100644
+--- a/crates/metal2vulkan-runtime/src/texture/storage_form.rs
++++ b/crates/metal2vulkan-runtime/src/texture/storage_form.rs
+@@ -450,10 +450,14 @@ impl Prepared {
+         let (first, import) = image.raw.swap(objects.raw, objects.import.take());
+         objects.raw = first;
+         objects.import = import;
++        swapped
++            .objects
++            .fbs
++            .extend(views.single_fbs.drain().map(|(_, fb)| fb));
+         swapped
+             .objects
+             .views
+-            .extend(views.drain().map(|(_, view)| view));
++            .extend(views.views.drain().map(|(_, view)| view));
+         Some((old.size(), bytes))
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/texture/wrapped.rs b/crates/metal2vulkan-runtime/src/texture/wrapped.rs
+index fcd1c46..3415451 100644
+--- a/crates/metal2vulkan-runtime/src/texture/wrapped.rs
++++ b/crates/metal2vulkan-runtime/src/texture/wrapped.rs
+@@ -611,7 +611,7 @@ impl Device {
+             options,
+             allow_gpu_optimized_contents: descriptor.allow_gpu_optimized_contents,
+             identity,
+-            views: Mutex::new(HashMap::new()),
++            views: Mutex::new(super::ImageViews::default()),
+             twin: None,
+             decoded: None,
+             form: Default::default(),
