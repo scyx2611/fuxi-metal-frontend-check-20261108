@@ -1,0 +1,96 @@
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 1a8d4d1..15f706a 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1594,7 +1594,15 @@ r3d_src_gmem_load(struct tu_cmd_buffer *cmd,
+                   const struct tu_image_view *iview,
+                   uint32_t layer)
+ {
+-   r3d_src_load<CHIP>(cmd, cs, iview, layer, VK_FILTER_NEAREST, true);
++   /* GMEM writes ignore RB_MRT_BUF_INFO.COLOR_SWAP unless MUTABLEEN is set,
++    * while TILE6_LINEAR host-imported BGRA8 surfaces rely on TP swap (WXYZ)
++    * when sampled by load_3d_blit (forced by need_y2_align). Overriding TP
++    * swap to WZYX swaps R and B on linear BGRA8 GMEM loads.
++    */
++   enum a6xx_tile_mode tile_mode = (enum a6xx_tile_mode) pkt_field_get(
++      A6XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE, iview->view.RB_MRT_BUF_INFO);
++   r3d_src_load<CHIP>(cmd, cs, iview, layer, VK_FILTER_NEAREST,
++                      tile_mode != TILE6_LINEAR);
+ }
+ 
+ template <chip CHIP>
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 0067476..788db40 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -498,6 +498,11 @@ tu_emit_cache_flush(struct tu_cmd_buffer *cmd_buffer)
+ {
+    struct tu_cs *cs = &cmd_buffer->cs;
+    struct tu_cache_state *cache = &cmd_buffer->state.cache;
++   if (TU_DEBUG(SYNCPASS)) {
++      cache->flush_bits |= TU_CMD_FLAG_WAIT_MEM_WRITES |
++                           TU_CMD_FLAG_WAIT_FOR_IDLE |
++                           TU_CMD_FLAG_WAIT_FOR_ME;
++   }
+    BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits;
+ 
+    tu6_emit_flushes<CHIP>(cmd_buffer, cs, cache);
+@@ -3355,11 +3360,25 @@ static void
+ tu6_sysmem_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                       tu_autotune::rp_ctx_t rp_ctx)
+ {
++   if (TU_DEBUG(SYNCPASS)) {
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_COLOR);
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_DEPTH);
++      tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++      tu_cs_emit_wfi(cs);
++      tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
++   }
++
+    /* Do any resolves of the last subpass. These are handled in the
+     * tile_store_cs in the gmem path.
+     */
+    tu6_emit_sysmem_resolves<CHIP>(cmd, cs, cmd->state.subpass);
+ 
++   if (TU_DEBUG(SYNCPASS)) {
++      tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++      tu_cs_emit_wfi(cs);
++      tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
++   }
++
+    tu_cs_emit_call(cs, &cmd->draw_epilogue_cs);
+ 
+    tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
+index 598c3dc..14441c1 100644
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -57,6 +57,7 @@ static const struct debug_control tu_debug_options[] = {
+    { "nocb", TU_DEBUG_NO_CONCURRENT_BINNING },
+    { "forcecb", TU_DEBUG_FORCE_CONCURRENT_BINNING },
+    { "computeroundrobin", TU_DEBUG_COMPUTE_ROUND_ROBIN },
++   { "syncpass", TU_DEBUG_SYNCPASS },
+    { NULL, 0 }
+ };
+ 
+@@ -73,7 +74,7 @@ const uint64_t tu_runtime_debug_flags =
+    TU_DEBUG_RAST_ORDER | TU_DEBUG_UNALIGNED_STORE |
+    TU_DEBUG_LOG_SKIP_GMEM_OPS | TU_DEBUG_3D_LOAD | TU_DEBUG_FDM |
+    TU_DEBUG_NO_CONCURRENT_RESOLVES | TU_DEBUG_NO_CONCURRENT_UNRESOLVES |
+-   TU_DEBUG_NO_BIN_MERGING;
++   TU_DEBUG_NO_BIN_MERGING | TU_DEBUG_SYNCPASS;
+ 
+ os_file_notifier_t tu_debug_notifier;
+ struct tu_env tu_env;
+diff --git a/src/freedreno/vulkan/tu_util.h b/src/freedreno/vulkan/tu_util.h
+index f73c1f9..aecc5eb 100644
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -75,6 +75,7 @@ enum tu_debug_flags : uint64_t
+    TU_DEBUG_NO_CONCURRENT_BINNING    = BITFIELD64_BIT(35),
+    TU_DEBUG_FORCE_CONCURRENT_BINNING = BITFIELD64_BIT(36),
+    TU_DEBUG_COMPUTE_ROUND_ROBIN      = BITFIELD64_BIT(37),
++   TU_DEBUG_SYNCPASS                 = BITFIELD64_BIT(38),
+ };
+ 
+ struct tu_env {
